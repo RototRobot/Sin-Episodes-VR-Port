@@ -578,6 +578,19 @@ public:
 	bool ProjectWorldToBackbuffer( const Vector& world, int eye,
 								   float& outX, float& outY ) const;
 
+	// A DIRECTION in this eye's view space -> a pixel in its backbuffer image.
+	// tanX right, tanY up, both as tangents of the angle off the eye's axis, so
+	// (0,0) is the optical centre -- which is NOT the middle of the image on an
+	// asymmetric frustum. Same projection as ProjectWorldToBackbuffer, but
+	// needs no head basis, so it works outside menus. For screen-space effects
+	// that should sit around the lens, such as the comfort vignette.
+	bool ProjectTangentToBackbuffer( float tanX, float tanY, int eye,
+									 float& outX, float& outY ) const;
+
+	// One eye's frustum as actually rendered, after the extension to the render
+	// target's aspect. False if that eye's parameters are not up yet.
+	bool EyeFrustumExtents( int eye, float& l, float& r, float& t, float& b ) const;
+
 	// Backbuffer size in pixels, as measured from the real surface at eye-surface
 	// creation. 0 until then. NOT the window client size -- those differ here
 	// (1800x2124 against 1200x1416) and using the wrong one puts the cursor in
@@ -698,10 +711,6 @@ private:
 	bool InstallMatrixHooks( void* materialSystem );
 	bool InstallTimeHook( void* engineClient );
 	bool InstallCullingHooks( void* engineClient );
-
-	// One eye's frustum as actually rendered, after the extension to the render
-	// target's aspect. False if that eye's parameters are not up yet.
-	bool EyeFrustumExtents( int eye, float& l, float& r, float& t, float& b ) const;
 
 	// Point the client's view setup at one eye, starting from `base` every time.
 	void ApplyEyeToViewSetup( CViewSetup& vs, const CViewSetup& base, int eye ) const;

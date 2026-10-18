@@ -240,18 +240,20 @@ inline void Breadcrumb( const char* fmt, ... )
 				 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, body );
 }
 
-inline void DumpBreadcrumbs()
+// `sink` is CrashLog by default; Log for a report that is not a crash (the
+// vehicle watcher), so sinvr_crash.log only ever holds crashes and freezes.
+inline void DumpBreadcrumbs( void ( *sink )( const char*, ... ) = CrashLog )
 {
 	CrumbRing& ring = Crumbs();
 	const LONG total = ring.next;
 	if ( total <= 0 )
 	{
-		CrashLog( "  (no events recorded)" );
+		sink( "  (no events recorded)" );
 		return;
 	}
 	const LONG count = ( total < kCrumbCount ) ? total : kCrumbCount;
 	for ( LONG i = total - count; i < total; ++i )
-		CrashLog( "  %s", ring.text[i % kCrumbCount] );
+		sink( "  %s", ring.text[i % kCrumbCount] );
 }
 
 // Which module an address belongs to, and how far into it. Far more useful than

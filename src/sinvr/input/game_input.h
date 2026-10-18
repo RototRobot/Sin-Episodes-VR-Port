@@ -21,11 +21,13 @@
 #include <windows.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include "../sdk/source_interfaces.h"
 #include "../vr/vr_backend.h"
 #include "../vr_camera.h"
 #include "holster_zones.h"
 #include "../../common/log.h"
+#include "../../common/crash_handler.h"
 
 namespace sinvr {
 
@@ -143,6 +145,21 @@ struct GameInputSettings
 	// because ClientCmd is queued and the engine samples the button on a later
 	// frame than the one we set it on.
 	float useAimTailSeconds = 0.20f;
+
+	// ---- USE AS A TAP -- the car that throws you straight back out ---------
+	//
+	// Caught by the vehicle watcher on 2026-10-07, first try: ONE +use at
+	// 58.002, in the car at 58.014, out again at 58.047 -- with the button still
+	// held throughout. Not a double press and not room-scale (no chase that
+	// session). The car read the same held press as "get out".
+	//
+	// So a CLICK is sent as +use for ONE frame. That is all an impulse use
+	// needs -- doors, buttons, pickups, getting in or out -- and the engine's
+	// impulse bit guarantees the one frame is seen. A press still down at
+	// useHoldMs is a HOLD instead, sent as one continuous press (chargers,
+	// anything continuous). See Apply() for how the two are told apart.
+	bool useTap = true;
+	unsigned int useHoldMs = 250;
 };
 
 // Is this string safe to paste into a console command?
@@ -284,7 +301,9 @@ public:
 			m_useAimUntilMs =
 				GetTickCount() + (DWORD)( m_settings.useAimTailSeconds * 1000.0f );
 
-		if ( m_settings.useTrace && in.use != m_use )
+		// Against the PHYSICAL button's last state, not m_use: with useTap the
+		// command is released a frame after the press while the button is held.
+		if ( m_settings.useTrace && in.use != m_usePhysWas )
 		{
 			const Vector& off = camera.PositionalOffset();
 			const float   offLen = sqrtf( off.x * off.x + off.y * off.y + off.z * off.z );
@@ -341,7 +360,77 @@ public:
 			}
 		}
 
-		Hold( engine, m_use, in.use, "+use", "-use" );
+		// ---- USE: a CLICK or a HOLD, decided before anything is sent ------
+		// See GameInputSettings::useTap for the car that made this necessary.
+		//
+		// The first version sent a one-frame tap on every press and switched to
+		// a hold at useHoldMs. Tested 2026-10-18 at a health station: it
+		// stuttered -- the tap started the station, the gap stopped it, the
+		// hold started it again. A press cannot be both, so it is now held back
+		// until it is known which it is:
+		//
+		//   released before useHoldMs   a CLICK: one-frame tap, sent on release
+		//   still down at useHoldMs     a HOLD: one continuous press from then
+		//                               until release -- no tap in front of it
+		//
+		// A click costs its own length in latency (presses measure ~150 ms),
+		// and the car still only ever sees a one-frame tap from a click. A hold
+		// that puts the player into (or out of) a vehicle is released the moment
+		// the vehicle watcher sees it happen, so a held Use cannot be read as
+		// the press to get straight back out.
+		{
+			bool wantUse = in.use;
+			if ( m_settings.useTap )
+			{
+				const DWORD now = GetTickCount();
+				wantUse = false;
+				if ( m_useTapPending )
+				{
+					// The frame after a click was sent: let it go. A new press
+					// landing on this very frame still starts its own timer.
+					m_useTapPending = false;
+					if ( in.use && !m_usePhysWas )
+					{
+						m_usePressMs = now;
+						m_useHolding = false;
+						m_useVehicleChanged = false;
+					}
+				}
+				else if ( in.use && !m_usePhysWas )
+				{
+					// Down: nothing yet. Wait to see which kind of press it is.
+					m_usePressMs = now;
+					m_useHolding = false;
+					m_useVehicleChanged = false;
+				}
+				else if ( in.use )
+				{
+					if ( !m_useHolding && ( now - m_usePressMs ) >= m_settings.useHoldMs )
+					{
+						m_useHolding = true;
+						m_useVehicleAtPress = m_inVehicle;
+					}
+					if ( m_useHolding )
+					{
+						if ( m_inVehicle != m_useVehicleAtPress )
+							m_useVehicleChanged = true;   // this hold got us in or out
+						wantUse = !m_useVehicleChanged;
+					}
+				}
+				else if ( m_usePhysWas && !m_useHolding )
+				{
+					// Up before it became a hold: a click. One frame, now.
+					wantUse = true;
+					m_useTapPending = true;
+				}
+				else
+				{
+					m_useHolding = false;
+				}
+			}
+			m_usePhysWas = in.use;
+			Hold( engine, m_use, wantUse, "+use", "-use" );
+		}
 		// Driven to false rather than skipped when the gesture owns it, so
 		// a button held at the moment the setting changes is released
 		// exactly once instead of sticking down forever.
@@ -556,6 +645,11 @@ public:
 		Hold( engine, m_attack2, false, "+attack2", "-attack2" );
 		Hold( engine, m_jump, false, "+jump", "-jump" );
 		Hold( engine, m_use, false, "+use", "-use" );
+		// Apply() is not called while released, so the physical edge tracking
+		// would go stale -- and a press after the menu would read as a hold.
+		m_usePhysWas = false;
+		m_useTapPending = false;
+		m_useHolding = false;
 		Hold( engine, m_reload, false, "+reload", "-reload" );
 		Hold( engine, m_crouch, false, "+duck", "-duck" );
 		Hold( engine, m_grenade, false, "+grenade", "-grenade" );
@@ -619,11 +713,21 @@ private:
 		state = want;
 		engine.ClientCmd( want ? onCmd : offCmd );
 		++m_commandsIssued;
+
+		// Every button edge into the breadcrumbs -- the vehicle watcher reads
+		// them back when a car throws the player out, and a double +use is the
+		// first thing to look for. Not movement and not firing: those change
+		// many times a second and would push everything else out of the ring.
+		if ( strstr( onCmd, "forward" ) == nullptr && strstr( onCmd, "back" ) == nullptr &&
+			 strstr( onCmd, "moveleft" ) == nullptr && strstr( onCmd, "moveright" ) == nullptr &&
+			 strstr( onCmd, "attack" ) == nullptr )
+			Breadcrumb( "input %s", want ? onCmd : offCmd );
 	}
 
 	void Turn( float x, VRCamera& camera, float dt )
 	{
 		m_lastTurnDelta = 0.0f;
+		m_smoothTurnRate = 0.0f;
 		const float dz = m_settings.turnDeadzone;
 
 		if ( m_settings.snapTurn )
@@ -649,6 +753,7 @@ private:
 			const float mag = ( fabsf( x ) - dz ) / ( span > 0.0f ? span : 1.0f );
 			const float dir = ( x > 0.0f ) ? 1.0f : -1.0f;
 			m_lastTurnDelta = dir * mag * m_settings.smoothDegreesPerSecond * dt;
+			m_smoothTurnRate = mag;
 		}
 
 		if ( m_lastTurnDelta != 0.0f )
@@ -667,7 +772,24 @@ public:
 	// know a shot is being fired.
 	bool AttackHeld() const { return m_attack || m_attack2; }
 
+	// For the comfort vignette: is the stick moving the player (any of the
+	// four movement commands held), and how fast is it smoothly turning them,
+	// 0..1 of full speed. Snap turns read 0 -- they are not smooth motion.
+	bool StickMoving() const { return m_forward || m_back || m_moveLeft || m_moveRight; }
+	float SmoothTurnRate() const { return m_smoothTurnRate; }
+
+	// From the vehicle watcher, every frame. See useTap.
+	void SetInVehicle( bool in ) { m_inVehicle = in; }
+
 private:
+	float m_smoothTurnRate = 0.0f;
+	bool m_inVehicle = false;
+	bool m_usePhysWas = false;
+	bool m_useTapPending = false;
+	bool m_useHolding = false;
+	bool m_useVehicleAtPress = false;
+	bool m_useVehicleChanged = false;
+	DWORD m_usePressMs = 0;
 	bool m_attack = false;
 	bool m_attack2 = false;
 	bool m_jump = false;

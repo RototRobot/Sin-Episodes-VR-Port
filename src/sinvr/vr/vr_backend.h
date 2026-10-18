@@ -351,6 +351,16 @@ public:
 	virtual unsigned long LastFaultTickMs() const { return 0; }
 	virtual const char* LastFaultWhere() const { return ""; }
 
+	// One controller pulse: `hand` is kHandLeft / kHandRight (the physical
+	// hand, not the weapon hand), amplitude 0..1, frequency in Hz. Fire and
+	// forget -- false only when the runtime refused it or haptics are unbound.
+	virtual bool Vibrate( int hand, float seconds, float frequency, float amplitude )
+	{
+		(void)hand; (void)seconds; (void)frequency; (void)amplitude;
+		return false;
+	}
+	virtual bool HapticsBound() const { return false; }
+
 	// Human-readable reason Init() failed, for the log.
 	virtual const char* LastError() const = 0;
 

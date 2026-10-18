@@ -476,6 +476,109 @@ public:
 
 	bool CurrentIsUi() const { return m_currentIsUi; }
 
+	// ---- MATERIALS TO HIDE ------------------------------------------------
+	//
+	// The main menu's background map frames the flat screen with decorations
+	// that make no sense in VR: start_menu/border_01 is a black band drawn
+	// $ignorez across the bottom of the picture, which in stereo becomes black
+	// bars on a plane cutting through the character; start_menu/camera_1 is a
+	// thin strip textured with _rt_Camera, a live camera feed, which in VR shows
+	// a slice of the character in the wrong place. Draws with a listed material
+	// are skipped outright -- nothing reaches the GPU, which also takes their
+	// full-screen blending off the menu's cost.
+	//
+	// Comma-separated names as GetName returns them ("start_menu/border_01"),
+	// case-insensitive, either slash.
+	// `menuOnly` entries apply only while the main menu's background map is
+	// loaded (SetBackgroundMap) -- for materials the levels also use, like the
+	// smoke particles, which a real smoke grenade still needs.
+	void SetHiddenMaterials( const char* csv )
+	{
+		m_hiddenCount = 0;
+		AddHiddenMaterials( csv, false );
+	}
+	void AddHiddenMaterials( const char* csv, bool menuOnly )
+	{
+		if ( !csv )
+			return;
+		const char* p = csv;
+		while ( *p && m_hiddenCount < kMaxHidden )
+		{
+			while ( *p == ',' || *p == ' ' || *p == '\t' )
+				++p;
+			int n = 0;
+			while ( *p && *p != ',' && n < (int)sizeof( m_hidden[0] ) - 1 )
+			{
+				char c = *p++;
+				if ( c == '\\' )
+					c = '/';
+				if ( c >= 'A' && c <= 'Z' )
+					c = (char)( c - 'A' + 'a' );
+				m_hidden[m_hiddenCount][n++] = c;
+			}
+			while ( n > 0 && ( m_hidden[m_hiddenCount][n - 1] == ' ' ||
+							   m_hidden[m_hiddenCount][n - 1] == '\t' ) )
+				--n;
+			m_hidden[m_hiddenCount][n] = 0;
+			while ( *p && *p != ',' )
+				++p;
+			if ( n > 0 )
+			{
+				m_hiddenDraws[m_hiddenCount] = 0;
+				m_hiddenMenuOnly[m_hiddenCount] = menuOnly;
+				++m_hiddenCount;
+			}
+		}
+	}
+	int HiddenCount() const { return m_hiddenCount; }
+	bool HiddenMenuOnly( int i ) const { return m_hiddenMenuOnly[i]; }
+
+	// Per frame from the render hook: is the loaded map a menu background?
+	void SetBackgroundMap( bool on ) { m_backgroundMap = on; }
+	const char* HiddenName( int i ) const { return m_hidden[i]; }
+	unsigned int HiddenDraws( int i ) const { return m_hiddenDraws[i]; }
+
+	// Called AFTER the engine's own Bind returns. Before it would be wrong: a
+	// Bind can flush geometry still batched under the PREVIOUS material, and
+	// that must be judged by the previous material's rule, not the new one's.
+	void NoteBound( const char* name )
+	{
+		m_hiddenIndex = -1;
+		if ( !name || m_hiddenCount == 0 )
+			return;
+		for ( int i = 0; i < m_hiddenCount; ++i )
+		{
+			if ( m_hiddenMenuOnly[i] && !m_backgroundMap )
+				continue;
+			const char* a = name;
+			const char* b = m_hidden[i];
+			for ( ;; ++a, ++b )
+			{
+				char c = *a;
+				if ( c == '\\' )
+					c = '/';
+				if ( c >= 'A' && c <= 'Z' )
+					c = (char)( c - 'A' + 'a' );
+				if ( c != *b )
+					break;
+				if ( c == 0 )
+				{
+					m_hiddenIndex = i;
+					return;
+				}
+			}
+		}
+	}
+
+	// Per draw: should this one be skipped? Counts it if so.
+	bool SkipDraw()
+	{
+		if ( m_hiddenIndex < 0 )
+			return false;
+		++m_hiddenDraws[m_hiddenIndex];
+		return true;
+	}
+
 	// Reset per ORTHO CALL, not per pass: see the bound argument above.
 	void NoteOrthoCall()
 	{
@@ -891,6 +994,14 @@ private:
 	unsigned int m_maxUiPerOrtho = 0;
 	unsigned int m_orthoCalls = 0;
 	float m_biasStep = 8.0f * kDepthUnit;
+	static constexpr int kMaxHidden = 16;
+	char m_hidden[kMaxHidden][64] = {};
+	unsigned int m_hiddenDraws[kMaxHidden] = {};
+	int m_hiddenCount = 0;
+	int m_hiddenIndex = -1;    // the bound material's slot in m_hidden, or -1
+	bool m_hiddenMenuOnly[kMaxHidden] = {};
+	bool m_backgroundMap = false;
+
 	MenuMaterialUse m_materials[kMaxMaterials] = {};
 	int m_materialCount = 0;
 
@@ -1080,6 +1191,8 @@ inline HRESULT __stdcall Detour_SetViewport( IDirect3DDevice9* device,
 inline HRESULT __stdcall Detour_DrawPrimitive( IDirect3DDevice9* device, D3DPRIMITIVETYPE type,
 											   UINT start, UINT count )
 {
+	if ( Probe().SkipDraw() )
+		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawPrim );
 	DepthGuard guard( device );
 	return g_originalDrawPrim( device, type, start, count );
@@ -1089,6 +1202,8 @@ inline HRESULT __stdcall Detour_DrawIndexedPrimitive( IDirect3DDevice9* device, 
 													  INT baseVertex, UINT minIndex, UINT numVertices,
 													  UINT startIndex, UINT primCount )
 {
+	if ( Probe().SkipDraw() )
+		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawIndexed );
 	DepthGuard guard( device );
 	return g_originalDrawIndexed( device, type, baseVertex, minIndex, numVertices,
@@ -1098,6 +1213,8 @@ inline HRESULT __stdcall Detour_DrawIndexedPrimitive( IDirect3DDevice9* device, 
 inline HRESULT __stdcall Detour_DrawPrimitiveUP( IDirect3DDevice9* device, D3DPRIMITIVETYPE type,
 												 UINT primCount, const void* vertices, UINT stride )
 {
+	if ( Probe().SkipDraw() )
+		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawPrimUP );
 	DepthGuard guard( device );
 	return g_originalDrawPrimUP( device, type, primCount, vertices, stride );
@@ -1108,6 +1225,8 @@ inline HRESULT __stdcall Detour_DrawIndexedPrimitiveUP( IDirect3DDevice9* device
 													    const void* indices, D3DFORMAT indexFormat,
 													    const void* vertices, UINT stride )
 {
+	if ( Probe().SkipDraw() )
+		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawIndexedUP );
 	DepthGuard guard( device );
 	return g_originalDrawIndexedUP( device, type, minIndex, numVertices, primCount,

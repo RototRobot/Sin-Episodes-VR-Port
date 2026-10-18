@@ -269,6 +269,13 @@ public:
 	// almost certainly why the earlier scan reported m_hViewModel[1..3] empty.
 	bool JustStartedFiring() const { return m_justStartedFiring; }
 
+	// The sequence that started THIS frame, if any -- the category and the
+	// name, as the haptics need both ("swing_hit" vs "swing_miss" are one
+	// category). Valid until the next Apply().
+	bool JustStarted() const { return m_justStarted; }
+	AnimCategory JustStartedCategory() const { return m_justStartedCat; }
+	const char* JustStartedName() const { return m_justStartedName; }
+
 	// Model name for any entity's m_nModelIndex, shared so callers do not need
 	// their own IVModelInfo binding.
 	const char* LookupModelName( int modelIndex )
@@ -369,6 +376,7 @@ public:
 		}
 
 		m_justStartedFiring = false;
+		m_justStarted = false;
 		const char* name = NameFor( seq );
 		const AnimCategory cat = ClassifySequence( name );
 
@@ -390,6 +398,9 @@ public:
 			++m_transitions;
 			if ( cat == kAnimFire )
 				m_justStartedFiring = true;
+			m_justStarted = true;
+			m_justStartedCat = cat;
+			m_justStartedName = name;
 			m_countByCategory[cat]++;
 			if ( suppress )
 				++m_suppressedAnims;
@@ -548,6 +559,9 @@ private:
 	unsigned int m_suppressedAnims = 0;
 	unsigned int m_suppressedFrames = 0;
 	bool m_justStartedFiring = false;
+	bool m_justStarted = false;
+	AnimCategory m_justStartedCat = kAnimUnknown;
+	const char* m_justStartedName = nullptr;
 	unsigned int m_countByCategory[kAnimGrenade + 1] = { 0 };
 };
 

@@ -159,6 +159,10 @@ public:
 	void SetRoomToWorldYaw( float deg ) { m_roomToWorldYaw = deg; }
 	const MenuPointerSettings& Settings() const { return m_settings; }
 
+	// Clicks actually sent to the menu, after debouncing -- the haptic tick
+	// watches this, so a press the debounce dropped does not buzz either.
+	unsigned int Clicks() const { return m_clicks; }
+
 	// Called only while a menu is up. `tanX`/`tanY` are the rendered frustum's
 	// half-tangents; without them there is no mapping and the pointer stays put.
 	// `fl/fr/ft/fb` are the MEAN of the two eyes' rendered frusta, in tangent

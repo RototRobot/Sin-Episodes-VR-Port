@@ -109,7 +109,16 @@
                }
             }
          ],
-         "haptics": [],
+         "haptics": [
+            {
+               "output": "/actions/sinvr/out/Haptic",
+               "path": "/user/hand/left/output/haptic"
+            },
+            {
+               "output": "/actions/sinvr/out/Haptic",
+               "path": "/user/hand/right/output/haptic"
+            }
+         ],
          "poses": [],
          "skeleton": [],
          "chords": []

@@ -46,6 +46,9 @@
 #include "render/d3d9_present_hook.h"
 #include "render/draw_probe.h"
 #include "render/stereo.h"
+#include "render/comfort_vignette.h"
+#include "render/frame_timing.h"
+#include "input/haptics.h"
 
 using namespace sinvr;
 
@@ -193,6 +196,27 @@ MenuCursor g_menuCursor;
 // Points at whatever a scripted camera is showing, while the player's head keeps
 // the view. See render/look_arrow.h.
 LookArrow g_lookArrow;
+
+// Controller vibration and the comfort vignette. See their headers.
+ControllerHaptics g_haptics;
+ComfortVignette g_vignette;
+// m_iHealth on the local player, found by name; -1 = no damage rumble.
+int g_healthOffset = -1;
+unsigned int g_hapticMenuClicks = 0;
+
+// ---- THE VEHICLE WATCHER -----------------------------------------------------
+//
+// Known bug: entering a car sometimes throws the player straight back out, which
+// soft-locks the scripted drive. It is not a crash, so nothing in the crash
+// reporting sees it. This watches m_hVehicle on the local player and writes the
+// entry, the exit and -- for an exit soon after entry -- every button edge and
+// event that led up to it, into sinvr.log.
+int g_vehicleOffset = -1;
+bool g_inVehicle = false;
+DWORD g_vehicleSinceMs = 0;
+unsigned int g_vehicleEntries = 0;
+unsigned int g_vehicleQuickExits = 0;
+unsigned int g_sixdofHeldInVehicle = 0;   // frames the body chase was held off
 MenuPanelSettings g_menuPanelSettings;
 // Pin the menu to the background map's own camera direction rather than to
 // wherever the player happened to be facing. See menu_panel_align_scene.
@@ -974,8 +998,77 @@ void SaveViewModelOffsets()
 // Re-submitted inside every eye pass. See StereoRenderer::SetPreEyePass:
 // the engine draws its overlay list during the first pass and clears it, so
 // anything submitted once per frame reaches one eye only.
+// ---- A CLEAN IMAGE FOR EACH EYE ------------------------------------------------
+//
+// Reported 2026-10-18 with a screenshot: on the main menu, a strip of the
+// character's trousers floating off to one side in the empty space. Source
+// does not clear the colour buffer before drawing a view -- on a flat screen
+// the world covers every pixel, or the previous frame at that pixel was the
+// same picture. Here the two eyes are drawn one after the other into ONE
+// backbuffer, and their frustums are offset by about a quarter of the image.
+// So wherever a scene draws nothing at all, the second eye shows what the
+// first eye left at those pixels: a slice of the scene, in the wrong place.
+//
+// Clearing to black before each pass costs one fast clear and fixes it for any
+// map with open void, not only the menu. stereo_clear_each_eye = 0 turns it off.
+bool g_clearEachEye = true;
+unsigned int g_eyeClears = 0;
+
+void ClearEyeImage()
+{
+	IDirect3DDevice9* device = D3D9Device();
+	if ( !device )
+		return;
+	unsigned int bbW = 0, bbH = 0;
+	Stereo().BackbufferSize( bbW, bbH );
+	if ( bbW == 0 || bbH == 0 )
+		return;
+
+	IDirect3DSurface9* backBuffer = nullptr;
+	if ( FAILED( device->GetBackBuffer( 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer ) ) ||
+		 !backBuffer )
+		return;
+
+	// Same save / rebind-only-if-needed / restore pattern as the menu cursor.
+	IDirect3DSurface9* savedTarget = nullptr;
+	device->GetRenderTarget( 0, &savedTarget );
+	D3DVIEWPORT9 savedViewport = {};
+	const bool haveViewport = SUCCEEDED( device->GetViewport( &savedViewport ) );
+	DWORD savedScissor = FALSE;
+	device->GetRenderState( D3DRS_SCISSORTESTENABLE, &savedScissor );
+
+	const bool needRebind = ( savedTarget != backBuffer );
+	bool bound = !needRebind;
+	if ( needRebind )
+		bound = SUCCEEDED( device->SetRenderTarget( 0, backBuffer ) );
+
+	if ( bound )
+	{
+		D3DVIEWPORT9 full = { 0, 0, bbW, bbH, 0.0f, 1.0f };
+		device->SetViewport( &full );
+		device->SetRenderState( D3DRS_SCISSORTESTENABLE, FALSE );
+		if ( SUCCEEDED( device->Clear( 0, nullptr, D3DCLEAR_TARGET,
+									   D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 ) ) )
+			++g_eyeClears;
+	}
+
+	if ( savedTarget )
+	{
+		if ( needRebind && bound )
+			device->SetRenderTarget( 0, savedTarget );
+		savedTarget->Release();
+	}
+	if ( haveViewport )
+		device->SetViewport( &savedViewport );
+	device->SetRenderState( D3DRS_SCISSORTESTENABLE, savedScissor );
+	backBuffer->Release();
+}
+
 void PreEyePass( int eye )
 {
+	if ( g_clearEachEye )
+		ClearEyeImage();
+
 	// CLEAR FIRST, then submit. The engine holds overlays for about a tick,
 	// which at 90 fps is longer than a frame -- so without this, last
 	// frame's copy is still in the list at last frame's world position and
@@ -1087,6 +1180,9 @@ void ReportResolution()
 
 void PostEyePass( int eye )
 {
+	// Under the cursor and the arrow: both are things to look at, and the
+	// vignette is never up in a menu anyway.
+	g_vignette.Draw( eye );
 	g_menuCursor.Draw( eye );
 	g_lookArrow.Draw( eye );
 }
@@ -1569,7 +1665,9 @@ void TraceViewModel( const char* tag )
 		 m[3], m[7], m[11] );
 }
 
-void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
+// The body of the View_Render detour; Detour_View_Render below wraps it in the
+// frame-time measurement.
+void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 {
 	++g_frames;
 	g_renderThreadId = GetCurrentThreadId();
@@ -1589,6 +1687,12 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 	// than at init -- and keeps running, because a level load undoes it.
 	const bool inGame = g_engine.Valid() && g_engine.IsInGame();
 	MaintainEngineTuning( inGame );
+
+	// The menu-only hidden materials apply on the background maps alone.
+	{
+		const char* lvl = inGame ? g_engine.GetLevelName() : nullptr;
+		Probe().SetBackgroundMap( lvl && strstr( lvl, "background" ) != nullptr );
+	}
 
 	// ---- IS A MENU UP? -----------------------------------------------------
 	//
@@ -1721,7 +1825,75 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 		// Gated on gameplay. A cutscene or a menu leaves the player frozen while
 		// the physical head keeps moving, and chasing it then would walk the
 		// body across the map while the player is not in control of it.
-		const bool sixdofLive = gameplay && g_camera.PositionalTracking();
+		// In a vehicle? Read every frame; transitions are logged. See the
+		// watcher's globals for why.
+		if ( g_vehicleOffset >= 0 && g_entities.Valid() )
+		{
+			const int vpi = g_engine.GetLocalPlayer();
+			void* vplayer = ( vpi > 0 ) ? g_entities.GetClientEntity( vpi ) : nullptr;
+			if ( vplayer )
+			{
+				const unsigned int h = *reinterpret_cast<const unsigned int*>(
+					reinterpret_cast<const unsigned char*>( vplayer ) + g_vehicleOffset );
+				const bool inVehicle = ( h != 0 && h != 0xFFFFFFFFu );
+				if ( inVehicle != g_inVehicle )
+				{
+					const DWORD now = GetTickCount();
+					const DWORD held = now - g_vehicleSinceMs;
+					g_inVehicle = inVehicle;
+					g_vehicleSinceMs = now;
+					if ( inVehicle )
+					{
+						++g_vehicleEntries;
+						Log( "vehicle: ENTERED (handle 0x%08X, entry #%u) | head %.1f units "
+							 "from the body | frozen=%d",
+							 h, g_vehicleEntries,
+							 sqrtf( g_camera.PositionalOffset().x * g_camera.PositionalOffset().x +
+									g_camera.PositionalOffset().y * g_camera.PositionalOffset().y ),
+							 g_camera.PlayerFrozen() ? 1 : 0 );
+						Breadcrumb( "vehicle ENTERED (entry #%u)", g_vehicleEntries );
+					}
+					else
+					{
+						Breadcrumb( "vehicle LEFT after %lu ms", (unsigned long)held );
+						// An exit this soon is not the player choosing to get out.
+						if ( held < 5000 )
+						{
+							++g_vehicleQuickExits;
+							LogWarn( "=== VEHICLE: THROWN OUT after %.2f s (quick exit #%u) ===",
+									 held / 1000.0f, g_vehicleQuickExits );
+							LogWarn( "vehicle: frozen=%d | head %.1f units from the body | "
+									 "room-scale held off %u frame(s) while seated",
+									 g_camera.PlayerFrozen() ? 1 : 0,
+									 sqrtf( g_camera.PositionalOffset().x * g_camera.PositionalOffset().x +
+											g_camera.PositionalOffset().y * g_camera.PositionalOffset().y ),
+									 g_sixdofHeldInVehicle );
+							LogWarn( "vehicle: use is sent as a %s -- the last events, oldest "
+									 "first. With a tap, '+use' is followed one frame later by "
+									 "'-use'; a +use still down at 'vehicle LEFT' is the bug:",
+									 g_input.Settings().useTap ? "TAP" : "HOLD (use_tap = 0)" );
+							DumpBreadcrumbs( Log );
+							LogWarn( "=== END VEHICLE EXIT ===" );
+						}
+						else
+						{
+							Log( "vehicle: LEFT after %.1f s", held / 1000.0f );
+						}
+					}
+				}
+			}
+		}
+
+		// ---- NOT WHILE SEATED -------------------------------------------------
+		//
+		// The vehicle owns the player's position while they are in it. Room-scale
+		// writing the player's origin there -- a lean in the seat is enough to
+		// start a chase -- fights the vehicle's own placement, and is one of the
+		// two prime suspects for the car throwing the player out.
+		if ( g_inVehicle && gameplay )
+			++g_sixdofHeldInVehicle;
+		g_input.SetInVehicle( g_inVehicle );
+		const bool sixdofLive = gameplay && g_camera.PositionalTracking() && !g_inVehicle;
 		// The head's facing and tilt shape the deadzone -- see SixDofSettings.
 		// Roll only reads as a lean while the head is roughly level: looking
 		// steeply up or down trades yaw and roll into each other.
@@ -2344,6 +2516,9 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 
 			g_input.Apply( g_engine, g_vr->Input(), g_camera, dt, moveYawOffset );
 
+			// After Apply, so it sees this frame's movement and turn.
+			g_vignette.Update( g_input.StickMoving(), g_input.SmoothTurnRate(), dt );
+
 			// Melee by gesture. After the camera so the poses are this frame's,
 			// and independent of GameInput because it is not a button -- it reads
 			// the weapon hand's motion rather than any action state.
@@ -2367,6 +2542,7 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 			g_input.ReleaseAll( g_engine );
 			g_melee.Release( g_engine );
 			g_arcadeReload.Release( g_engine );
+			g_vignette.Update( false, 0.0f, dt );   // nothing moves you in a menu
 
 			// ...except the MENU button. Releasing everything else and then not
 			// reading this one meant the button could open a menu and never
@@ -2475,6 +2651,13 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 						NormalizeAngle( g_camera.ViewAngles().y - g_vr->Hmd().angles.y ) );
 					g_menuPointer.UpdateOnPanel( *g_vr, g_menuPanelGeom );
 
+					// A tick for each click the pointer actually sent.
+					if ( g_menuPointer.Clicks() != g_hapticMenuClicks )
+					{
+						g_hapticMenuClicks = g_menuPointer.Clicks();
+						g_haptics.OnMenuClick( *g_vr, g_menuPointer.Settings().useOffHand );
+					}
+
 					// The D3D9 cursor reads the SAME world position the
 					// overlay marker does, so the two can never point at
 					// different places.
@@ -2517,6 +2700,31 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 			void* vm = g_viewModel.ResolveViewModel( g_engine );
 			if ( vm )
 				g_viewModelAnim.Apply( vm );
+		}
+
+		// Vibration from the same stream: each fire sequence is one shot as the
+		// game counted it. Gameplay only -- the menu's background map has a
+		// viewmodel of its own.
+		if ( gameplay && g_viewModelAnim.JustStarted() )
+			g_haptics.OnSequence( *g_vr, g_viewModelAnim.JustStartedCategory(),
+								  g_viewModelAnim.JustStartedName(),
+								  g_viewModelAnim.CurrentModelKey(), g_twoHanded.Engaged() );
+
+		// Damage rumble: the local player's health, read by name each frame.
+		{
+			int health = -1;
+			if ( gameplay && g_healthOffset >= 0 && g_entities.Valid() )
+			{
+				const int pi = g_engine.GetLocalPlayer();
+				void* player = ( pi > 0 ) ? g_entities.GetClientEntity( pi ) : nullptr;
+				if ( player )
+					health = *reinterpret_cast<const int*>(
+						reinterpret_cast<const unsigned char*>( player ) + g_healthOffset );
+			}
+			if ( health < 0 )
+				g_haptics.ResetHealth();
+			else
+				g_haptics.OnHealth( *g_vr, health );
 		}
 
 		// Layout diagnosis, spaced out so it never costs a frame twice in a row.
@@ -2823,6 +3031,23 @@ void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
 		--g_vmTraceFrames;
 }
 
+// Times the whole of View_Render -- both eye passes and everything around them
+// -- for the frame-time report. The outermost call only: the stereo loop calls
+// back into the engine's View_Render from inside this one.
+void __fastcall Detour_View_Render( void* thisptr, void* edx, vrect_t* rect )
+{
+	static int s_timingDepth = 0;
+	const double t0 = FrameTiming::Now();
+	++s_timingDepth;
+	ViewRenderBody( thisptr, edx, rect );
+	--s_timingDepth;
+	if ( s_timingDepth == 0 )
+	{
+		Timing().SetMenu( g_camera.UiMode() );
+		Timing().Add( kPhaseRender, FrameTiming::Now() - t0 );
+	}
+}
+
 //-----------------------------------------------------------------------------
 // Verification pass. Expected values were read out of a live process; anything
 // else means the vtable mapping has drifted and nothing downstream is safe.
@@ -2955,7 +3180,7 @@ void RunSanityCheck()
 // The release this build is. Logged first thing, so a log from someone else's
 // machine says which build it came from -- the 2026-09-11 crash could not be
 // matched to one, because nothing in it said.
-constexpr const char* kSinVRVersion = "1.0.2";
+constexpr const char* kSinVRVersion = "1.0.3";
 
 void LogEnvironment()
 {
@@ -3227,6 +3452,20 @@ DWORD WINAPI InitThread( LPVOID )
 	Probe().SetEnabled( g_config.GetBool( "menu_draw_probe", true ) );
 	Probe().SetFixMode( g_config.GetInt( "menu_depth_fix", kFixUiBias ) );
 	Probe().SetBiasStep( g_config.GetFloat( "menu_depth_bias", 3.0f ) );
+	// Materials that are not drawn -- see SetHiddenMaterials. Two lists: one
+	// everywhere, one only while the main menu's background map is loaded.
+	{
+		const char* hide = g_config.GetString( "hide_materials", "" );
+		const char* menuHide = g_config.GetString(
+			"menu_hide_materials",
+			"start_menu/border_01,particle/particle_smokegrenade,particle/particle_noisesphere" );
+		Probe().SetHiddenMaterials( hide );
+		Probe().AddHiddenMaterials( menuHide, true );
+		g_clearEachEye = g_config.GetBool( "stereo_clear_each_eye", true );
+		Log( "hide_materials: never drawn: %s | on the main menu only: %s",
+			 ( hide && *hide ) ? hide : "(none)",
+			 ( menuHide && *menuHide ) ? menuHide : "(none)" );
+	}
 	g_vrCameraEnabled = g_config.GetBool( "vr_enabled", true );
 	g_camera.SetApplyRoll( g_config.GetBool( "apply_roll", true ) );
 	g_camera.SetPitchLimit( g_config.GetFloat( "pitch_limit", 89.0f ) );
@@ -3628,6 +3867,22 @@ DWORD WINAPI InitThread( LPVOID )
 			 g_playerFlagsOffset >= 0 ? "readable"
 									  : "unreadable; falling back to the "
 										"duration heuristic alone" );
+
+		// The vehicle watcher's one field. Missing = no watcher and room-scale is
+		// not held off in cars, which is what every earlier build did.
+		{
+			const char* foundIn = "CBasePlayer";
+			g_vehicleOffset = g_netProps.Find( "CBasePlayer", "m_hVehicle" );
+			if ( g_vehicleOffset < 0 )
+				g_vehicleOffset = g_netProps.FindAnywhere( "m_hVehicle", &foundIn );
+			if ( g_vehicleOffset >= 0 )
+				Log( "vehicle: m_hVehicle at +0x%X in %s (found by name) -- entering and "
+					 "leaving vehicles is logged, and room-scale is held off while seated",
+					 g_vehicleOffset, foundIn ? foundIn : "?" );
+			else
+				LogWarn( "vehicle: m_hVehicle not found in any client class -- vehicles are "
+						 "not watched" );
+		}
 
 		g_punchAngleOffset = g_netProps.Find( "CBasePlayer", "m_vecPunchAngle" );
 		if ( g_punchAngleOffset < 0 )
@@ -4269,6 +4524,8 @@ DWORD WINAPI InitThread( LPVOID )
 	inputSettings.useTrace = g_config.GetBool( "use_trace", false );
 	inputSettings.useAimHead = g_config.GetBool( "use_aim_head", true );
 	inputSettings.useAimTailSeconds = g_config.GetFloat( "use_aim_tail", 0.20f );
+	inputSettings.useTap = g_config.GetBool( "use_tap", true );
+	inputSettings.useHoldMs = (unsigned int)g_config.GetFloat( "use_hold_ms", 250.0f );
 	inputSettings.menuDoubleClickMs =
 		(unsigned int)g_config.GetFloat( "menu_double_click_ms", 400.0f );
 	inputSettings.smoothDegreesPerSecond =
@@ -4509,6 +4766,50 @@ DWORD WINAPI InitThread( LPVOID )
 				 melee.minSpeed, melee.minTravel );
 	}
 
+	// Controller vibration.
+	{
+		HapticsSettings hs;
+		hs.enabled = g_config.GetBool( "haptics", true );
+		hs.strength = g_config.GetFloat( "haptics_strength", 1.0f );
+		hs.fire = g_config.GetBool( "haptics_fire", true );
+		hs.damage = g_config.GetBool( "haptics_damage", true );
+		hs.feedback = g_config.GetBool( "haptics_feedback", true );
+		g_haptics.SetSettings( hs );
+
+		// The damage rumble needs the player's health, found by name like
+		// every other field this mod reads. Missing = no damage rumble, and
+		// nothing else changes.
+		if ( hs.enabled && hs.damage && g_netProps.Init( g_client ) )
+		{
+			const char* foundIn = "CBasePlayer";
+			g_healthOffset = g_netProps.Find( "CBasePlayer", "m_iHealth" );
+			if ( g_healthOffset < 0 )
+				g_healthOffset = g_netProps.FindAnywhere( "m_iHealth", &foundIn );
+			if ( g_healthOffset >= 0 )
+				Log( "haptics: m_iHealth at +0x%X in %s (found by name) -- damage rumble on",
+					 g_healthOffset, foundIn ? foundIn : "?" );
+			else
+				LogWarn( "haptics: m_iHealth not found in any client class -- no damage "
+						 "rumble; shots and the rest still vibrate" );
+		}
+
+		Log( "haptics: %s, strength %.2f (fire %s, damage %s, feedback %s)",
+			 hs.enabled ? "ON" : "off", hs.strength, hs.fire ? "on" : "off",
+			 hs.damage ? "on" : "off", hs.feedback ? "on" : "off" );
+	}
+
+	// Comfort vignette.
+	{
+		ComfortVignetteSettings cv;
+		cv.enabled = g_config.GetBool( "comfort_vignette", false );
+		cv.strength = g_config.GetFloat( "comfort_vignette_strength", 0.5f );
+		cv.onTurn = g_config.GetBool( "comfort_vignette_on_turn", true );
+		g_vignette.SetSettings( cv );
+		Log( "comfort vignette: %s, strength %.2f%s", cv.enabled ? "ON" : "off",
+			 g_vignette.Settings().strength,
+			 cv.onTurn ? ", closes for smooth turning too" : ", movement stick only" );
+	}
+
 	g_vr = CreateOpenVRBackend();
 	if ( g_vr->Init( vrSettings ) )
 	{
@@ -4730,7 +5031,7 @@ DWORD WINAPI InitThread( LPVOID )
 		stereoSettings.menuAnchorDistance = g_config.GetFloat( "menu_anchor_distance", 150.0f );
 		g_menuPanelSettings.enabled = g_config.GetBool( "menu_world_panel", true );
 		g_menuPanelSettings.distance = g_config.GetFloat( "menu_anchor_distance", 150.0f );
-		g_menuPanelSettings.yawOffset = g_config.GetFloat( "menu_anchor_yaw", -12.0f );
+		g_menuPanelSettings.yawOffset = g_config.GetFloat( "menu_anchor_yaw", 0.0f );
 		g_menuPanelSettings.heightOffset = g_config.GetFloat( "menu_anchor_height", 0.0f );
 		g_menuPanelSettings.width = g_config.GetFloat( "menu_panel_width", 190.0f );
 		g_menuPanelSettings.billboard = g_config.GetBool( "menu_panel_billboard", false );
@@ -5081,6 +5382,33 @@ DWORD WINAPI InitThread( LPVOID )
 			 g_camera.EngineDriveEvents(),
 			 g_camera.EngineDriving() ? "ACTIVE -- your head owns the view" : "idle" );
 	}
+
+	// Unconditional: "no shots counted" is as much an answer as a count.
+	if ( g_vr && g_vr->IsReady() )
+		g_haptics.LogState( *g_vr );
+	g_vignette.LogState();
+	Timing().Report();
+	if ( Probe().HiddenCount() > 0 )
+	{
+		char line[512] = "";
+		for ( int i = 0; i < Probe().HiddenCount(); ++i )
+		{
+			const size_t len = strlen( line );
+			_snprintf_s( line + len, sizeof( line ) - len, _TRUNCATE, "%s%s%s x%u",
+						 i ? ", " : "", Probe().HiddenName( i ),
+						 Probe().HiddenMenuOnly( i ) ? " (menu)" : "", Probe().HiddenDraws( i ) );
+		}
+		Log( "hide_materials: draws skipped this session -- %s", line );
+	}
+	Log( "stereo clear: %s | %u eye image(s) cleared this session",
+		 g_clearEachEye ? "each eye cleared to black before drawing" : "OFF",
+		 g_eyeClears );
+	if ( g_vehicleOffset >= 0 )
+		Log( "vehicle: %s | %u entr%s this session, %u thrown out within 5 s | "
+			 "room-scale held off %u frame(s) while seated",
+			 g_inVehicle ? "IN A VEHICLE" : "on foot", g_vehicleEntries,
+			 g_vehicleEntries == 1 ? "y" : "ies", g_vehicleQuickExits,
+			 g_sixdofHeldInVehicle );
 
 	// UNCONDITIONAL, and that is the point. The old line above only printed
 	// once a stretch had been detected, so a cutscene the detector MISSED --

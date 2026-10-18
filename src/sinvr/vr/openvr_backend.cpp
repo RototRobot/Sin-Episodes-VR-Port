@@ -341,6 +341,11 @@ public:
 	void LogSubmitSafety() override;
 	unsigned long LastFaultTickMs() const override { return m_lastFaultMs; }
 	const char* LastFaultWhere() const override { return m_lastFaultWhere; }
+	bool Vibrate( int hand, float seconds, float frequency, float amplitude ) override;
+	bool HapticsBound() const override
+	{
+		return m_input && m_actions.haptic != vr::k_ulInvalidActionHandle;
+	}
 
 	const EyeParams& GetEyeParams( int eye ) const override
 	{
@@ -403,7 +408,11 @@ private:
 		vr::VRActionHandle_t menu = vr::k_ulInvalidActionHandle;
 		vr::VRActionHandle_t recenter = vr::k_ulInvalidActionHandle;
 		vr::VRActionHandle_t grenade = vr::k_ulInvalidActionHandle;
+		// Output, not input: one vibration action bound to both hands, aimed at
+		// a hand per call by restricting it to that hand's input source.
+		vr::VRActionHandle_t haptic = vr::k_ulInvalidActionHandle;
 	} m_actions;
+	unsigned int m_hapticErrors = 0;
 
 	// Which ACTION sits on each stick's click, discovered from the live
 	// bindings rather than assumed. See DiscoverStickClicks.
@@ -1240,6 +1249,52 @@ bool OpenVRBackend::InitInput()
 	Log( "openvr: input ready, %d/%d actions bound from %s",
 		 (int)( sizeof( wanted ) / sizeof( wanted[0] ) ) - failed,
 		 (int)( sizeof( wanted ) / sizeof( wanted[0] ) ), manifest );
+
+	// Haptics, separately: an older actions\ folder copied over a newer mod has
+	// no output action, and that must cost the rumble and nothing else.
+	if ( m_input->GetActionHandle( "/actions/sinvr/out/Haptic", &m_actions.haptic )
+			 != vr::VRInputError_None ||
+		 m_actions.haptic == vr::k_ulInvalidActionHandle )
+	{
+		m_actions.haptic = vr::k_ulInvalidActionHandle;
+		LogWarn( "openvr: no haptic action in the manifest -- controller vibration is OFF. "
+				 "Copy the mod's actions\\ folder over the old one." );
+	}
+	else
+	{
+		Log( "openvr: haptics ready (/actions/sinvr/out/Haptic, both hands)" );
+	}
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// One pulse on one hand. The action is bound to BOTH hands' haptic outputs, so
+// restricting it to a hand's input source is what picks the hand -- the same
+// device-restriction the grip reads use. With no per-hand sources the pulse
+// would go to both hands, which is wrong for a gun, so it is dropped instead.
+//-----------------------------------------------------------------------------
+bool OpenVRBackend::Vibrate( int hand, float seconds, float frequency, float amplitude )
+{
+	if ( !HapticsBound() || seconds <= 0.0f || amplitude <= 0.0f )
+		return false;
+
+	const vr::VRInputValueHandle_t source =
+		m_handSource[( hand == kHandRight ) ? kHandRight : kHandLeft];
+	if ( source == vr::k_ulInvalidInputValueHandle )
+		return false;
+
+	if ( amplitude > 1.0f )
+		amplitude = 1.0f;
+
+	const vr::EVRInputError e = m_input->TriggerHapticVibrationAction(
+		m_actions.haptic, 0.0f, seconds, frequency, amplitude, source );
+	if ( e != vr::VRInputError_None )
+	{
+		if ( m_hapticErrors++ < 5 )
+			LogWarn( "openvr: TriggerHapticVibrationAction failed (%d) on the %s hand",
+					 (int)e, hand == kHandRight ? "right" : "left" );
+		return false;
+	}
 	return true;
 }
 

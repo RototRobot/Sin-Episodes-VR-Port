@@ -27,6 +27,7 @@
 #include "../../common/crash_handler.h"
 #include "../hooks/vtable_hook.h"
 #include "draw_probe.h"
+#include "frame_timing.h"
 
 namespace sinvr {
 namespace {
@@ -271,7 +272,9 @@ bool SubmitStereo()
 	//
 	// PreSubmit/PostSubmit are the explicit-timing handshake and also touch the
 	// Vulkan queue, so they belong inside the same lock as the submits.
+	const double drainStart = FrameTiming::Now();
 	g_d3dvr->LockSubmissionQueue();
+	Timing().NoteDrain( FrameTiming::Now() - drainStart );
 
 	bool allSubmitted = true;
 	g_vr->PreSubmit();
@@ -945,9 +948,14 @@ HRESULT __stdcall Detour_Present( IDirect3DDevice9* device, const RECT* src, con
 			// Held back while the headset sleeps, while recovering from a caught
 			// fault, or on a GPU mismatch -- see the backend. The frame loop below
 			// runs either way: WaitGetPoses every frame is what keeps scene focus.
+			const double t0 = FrameTiming::Now();
 			if ( !g_vr->SubmitPaused() )
 				SubmitFrame( device );
+			const double t1 = FrameTiming::Now();
 			g_vr->BeginFrame();
+			const double t2 = FrameTiming::Now();
+			Timing().Add( kPhaseSubmit, ( t1 - t0 ) - Timing().TakeDrain() );
+			Timing().Add( kPhaseWait, t2 - t1 );
 		}
 	}
 
@@ -958,7 +966,11 @@ HRESULT __stdcall Detour_Present( IDirect3DDevice9* device, const RECT* src, con
 	// scaled into the mirror while the backbuffer, the eye surfaces and the
 	// image already submitted to the compositor stay at full resolution. When
 	// there is no mirror this is exactly the window Present was called with.
-	return g_originalPresent( device, src, dest, PresentTarget( window ), dirty );
+	const double tm = FrameTiming::Now();
+	const HRESULT hr = g_originalPresent( device, src, dest, PresentTarget( window ), dirty );
+	Timing().Add( kPhaseMirror, FrameTiming::Now() - tm );
+	Timing().EndFrame();
+	return hr;
 }
 
 //-----------------------------------------------------------------------------

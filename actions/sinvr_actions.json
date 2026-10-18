@@ -73,6 +73,10 @@
       {
          "name": "/actions/sinvr/in/Recenter",
          "type": "boolean"
+      },
+      {
+         "name": "/actions/sinvr/out/Haptic",
+         "type": "vibration"
       }
    ],
    "action_sets": [
@@ -98,7 +102,8 @@
          "/actions/sinvr/in/Flashlight": "Flashlight",
          "/actions/sinvr/in/Menu": "Menu / Escape",
          "/actions/sinvr/in/Recenter": "Recentre view",
-         "/actions/sinvr/in/Grenade": "Throw grenade"
+         "/actions/sinvr/in/Grenade": "Throw grenade",
+         "/actions/sinvr/out/Haptic": "Vibration (both hands)"
       }
    ]
 }

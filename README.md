@@ -101,10 +101,17 @@ startup, including per-eye field of view, IPD and render resolution.
   travels down the barrel, so sighting works at every range and **you can shoot
   round a corner** with the gun past it and your head still behind. Per-weapon
   muzzle calibration ships tuned; `shot_from_gun`
+- **Controller vibration** — every shot kicks in your hand, felt per weapon, and
+  in the off hand too while it holds the foregrip; melee hits, damage, weapon
+  draws, reloads, grenade throws and menu clicks each have their own pulse.
+  `haptics`, `haptics_strength`
 
 ### Movement and comfort
 
 - **Smooth or snap turning**
+- **Comfort vignette**, optional — the edges of the view darken while the
+  thumbstick moves or smoothly turns you, never for walking in your room.
+  `comfort_vignette`, with `comfort_vignette_strength` for how far it closes in
 - **Physical crouch** — duck by physically ducking
 - **Swimming** is directed by the headset rather than the weapon hand
 - **Left-handed mode** Swaps the gun hand and will auto mirrors every button pair
@@ -530,12 +537,22 @@ is worth. Each one says what you can do about it, where anything can be.
 > They are kept so that anyone who read the old list, or an old thread, can see
 > they are dealt with.
 
-### Soft Lock entering a Car
+### ~~Soft Lock entering a Car~~ — FIXED in 1.0.3
 
-this is the most Severe issue, sometimes when you enter a car it will just 
-eject you, I was unable to find the cause, in any case there are only two
-instances of getting into a car so the workaround for now is just to make 
-a save before hand.
+Entering a car could throw you straight back out, which soft-locked the scripted
+drive. 1.0.3's vehicle logging caught it: one press of Use put the player in the
+car, and 33 ms later the car read the same, still-held press as the press to get
+out.
+
+Use now tells a **click** from a **hold** before sending anything. A click is sent
+as a single quick tap when you let go, which a car cannot misread; a press held
+past `use_hold_ms` (250 ms) is held down for as long as you hold it, for health
+stations, and is let go the moment it puts you into a vehicle. `use_tap = 0`
+restores the old behaviour.
+
+If a car ever does throw you out, `sinvr.log` now says so in a
+`=== VEHICLE: THROWN OUT ===` block listing every button press that led up to it
+-- please send it. Saving before getting into a car is still a sensible habit.
 
 ### ~~It is not true room-scale~~ — FIXED
 
@@ -699,8 +716,19 @@ disagree about what is visible through a doorway — one eye loses the room beyo
 The cure is to stop the engine closing doorways at all, which means it draws far
 more of the map than a flat game would, twice per frame.
 
-If you are short of frames, that setting and `vr_resolution_scale` are the two
-biggest levers, in that order.
+If you are short of frames, the biggest levers, in order:
+
+1. **`dxvk_sample_rate_shading = 0`** — if the game stutters or the main menu
+   feels sluggish, try this first. It is on by default because it smooths the
+   shimmer on grates, railings and fences, and it is by far the most expensive
+   setting in the mod: measured on a GTX 1080 Ti, the main menu ran at ~35 fps
+   with it on and 90 with it off.
+2. `engine_portals_open_all`, above.
+3. `vr_resolution_scale`.
+
+`sinvr.log`'s heartbeat prints a `frame time` line for menus and for play, split
+into where each frame's time went, so the effect of any of these can be read
+rather than guessed.
 
 
 ---

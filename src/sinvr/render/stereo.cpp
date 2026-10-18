@@ -1121,6 +1121,11 @@ void __fastcall Detour_Bind( void* thisptr, void* edx, void* material,
 
 	if ( g_originalBind )
 		g_originalBind( thisptr, edx, material, proxyData );
+
+	// After the engine's Bind, for the hidden-material list: see
+	// DrawProbe::NoteBound for why the order matters. Our own loads clear it,
+	// so a draw of ours is never skipped.
+	Probe().NoteBound( g_inOurLoad ? nullptr : name );
 }
 
 void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
@@ -2247,6 +2252,38 @@ bool StereoRenderer::ProjectWorldToBackbuffer( const Vector& world, int eye,
 
 	outX = ( ndcX * 0.5f + 0.5f ) * (float)g_eyeWidth;
 	outY = ( 0.5f - ndcY * 0.5f ) * (float)g_eyeHeight;
+	return true;
+}
+
+bool StereoRenderer::ProjectTangentToBackbuffer( float tanX, float tanY, int eye,
+												  float& outX, float& outY ) const
+{
+	outX = 0.0f;
+	outY = 0.0f;
+
+	if ( eye < 0 || eye >= kEyeCount || g_eyeWidth == 0 || g_eyeHeight == 0 || !m_vr )
+		return false;
+
+	const EyeParams& e = m_vr->GetEyeParams( eye );
+	if ( !e.valid )
+		return false;
+
+	float fl, fr, ft, fb;
+	EyeBounds bounds;
+	ComputeEyeFrustum( e, m_renderAspect, m_adjust[eye], fl, fr, ft, fb, bounds );
+
+	VMatrix proj;
+	BuildProjection( fl, fr, ft, fb, m_settings.zNear, m_settings.zFar, proj );
+
+	// The direction as a point one unit in front of the eye (view looks down -Z),
+	// then exactly the steps ProjectWorldToBackbuffer takes from view space on.
+	const float vx = tanX, vy = tanY, vz = -1.0f;
+	const float cx = proj.m[0][0] * vx + proj.m[0][2] * vz;
+	const float cy = proj.m[1][1] * vy + proj.m[1][2] * vz;
+	const float cw = -vz;
+
+	outX = ( cx / cw * 0.5f + 0.5f ) * (float)g_eyeWidth;
+	outY = ( 0.5f - cy / cw * 0.5f ) * (float)g_eyeHeight;
 	return true;
 }
 
