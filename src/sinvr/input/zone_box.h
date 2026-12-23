@@ -71,9 +71,32 @@ struct ZoneBox
 // boxes are expressed in. One implementation, shared -- holster_zones.h,
 // melee_gesture.h and arcade_reload.h each had their own copy of this and they
 // have to agree exactly or a box means a different place to each of them.
-inline void ToBodyFrame( const Vector& handPos, const Vector& headPos, float headYawDeg,
+// The body's frame, when body_yaw.h is tracking it: the "level eye" (where the
+// eyes would be facing the body's way, on the estimated neck) and the body's
+// yaw, in room space. Every zone measures from it instead of the raw head, so a
+// glance no longer swings the holsters round.
+struct BodyFrameState
+{
+	bool valid = false;
+	Vector origin = { 0.0f, 0.0f, 0.0f };   // the level eye
+	Vector neck = { 0.0f, 0.0f, 0.0f };
+	float yaw = 0.0f;
+};
+inline BodyFrameState& BodyFrameNow()
+{
+	static BodyFrameState s;
+	return s;
+}
+
+// Every caller passes the headset's position and yaw. While the body frame is
+// tracked those are replaced by it here, in one place, so no consumer can be
+// left measuring from the head by mistake.
+inline void ToBodyFrame( const Vector& handPos, const Vector& headPosIn, float headYawIn,
 						 float& forward, float& lateral, float& up )
 {
+	const BodyFrameState& bf = BodyFrameNow();
+	const Vector& headPos = bf.valid ? bf.origin : headPosIn;
+	const float headYawDeg = bf.valid ? bf.yaw : headYawIn;
 	const float yawRad = headYawDeg * 0.01745329252f;
 	const float cy = cosf( yawRad );
 	const float sy = sinf( yawRad );

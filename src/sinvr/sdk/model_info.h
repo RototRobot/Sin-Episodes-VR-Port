@@ -42,6 +42,7 @@ namespace modelinfo_slot
 	// SDK 2004 declaration order, with slot 0 taken by the virtual destructor.
 	// Treated as a HYPOTHESIS that Validate() has to confirm, not as fact.
 	constexpr int kGetModel = 1;
+	constexpr int kGetModelIndex = 2;
 	constexpr int kGetModelName = 3;
 }
 
@@ -78,6 +79,46 @@ public:
 	// Model name for an index, or nullptr. The first successful call also
 	// validates the slot hypothesis; after a failed validation this always
 	// returns nullptr rather than retrying a call that may fault.
+	// The model_t* for an index -- what DrawModel takes. Null if unknown.
+	const void* ModelForIndex( int modelIndex )
+	{
+		if ( !m_iface || modelIndex <= 0 || ( m_validated && !m_usable ) )
+			return nullptr;
+		const void* model = nullptr;
+		__try
+		{
+			model = VCall<modelinfo_slot::kGetModel, const void*, int>( m_iface, modelIndex );
+		}
+		__except ( EXCEPTION_EXECUTE_HANDLER )
+		{
+			model = nullptr;
+		}
+		return model;
+	}
+
+	// The model for a path the game has precached, checked by reading its name
+	// back; nullptr otherwise.
+	const void* ModelForName( const char* path )
+	{
+		if ( !m_iface || !path || ( m_validated && !m_usable ) )
+			return nullptr;
+		int index = -1;
+		__try
+		{
+			index = VCall<modelinfo_slot::kGetModelIndex, int, const char*>( m_iface, path );
+		}
+		__except ( EXCEPTION_EXECUTE_HANDLER )
+		{
+			index = -1;
+		}
+		if ( index <= 0 )
+			return nullptr;
+		const char* name = NameForIndex( index );
+		if ( !name || _stricmp( name, path ) != 0 )
+			return nullptr;
+		return ModelForIndex( index );
+	}
+
 	const char* NameForIndex( int modelIndex )
 	{
 		if ( !m_iface || modelIndex <= 0 )

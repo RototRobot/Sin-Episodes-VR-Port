@@ -55,7 +55,7 @@ Left 4 Dead 2 and Portal 2 VR mods to use for heavy reference.
 ## Requirements
 
 - **SiN Episodes: Emergence** on Steam
-- A SteamVR-compatible headset with two motion controllers
+- A SteamVR-compatible headset, with two motion controllers or an Xbox-style gamepad
 - **SteamVR** installed and running
 - A GPU with Vulkan support (DXVK translates the game's Direct3D 9 to Vulkan)
 - Windows
@@ -70,7 +70,12 @@ startup, including per-eye field of view, IPD and render resolution.
 
 ### Rendering
 
-- **Stereoscopic rendering** — The Game is running Native Stereo Images once per eye at 90 fps Not AER or any other alternative methods.
+- **Stereoscopic rendering** — real stereo for both eyes in every frame, not AER
+  or any other alternative method
+- **Single-pass stereo** — the game draws the left eye and the mod's Direct3D
+  build replays that frame for the right one, corrected per vertex. In a heavy
+  fight on a GTX 1080 Ti that took ~36 fps to ~51. `single_pass`
+- **SteamVR or OpenXR** — `vr_runtime`, SteamVR by default
 - **Per-eye asymmetric projection** taken from the runtime, so the image is
   geometrically correct rather than an approximation
 - **Automatic render resolution** — the game window is sized from the headset's
@@ -84,6 +89,14 @@ startup, including per-eye field of view, IPD and render resolution.
 
 ### Weapons and hands
 
+- **Blade's hands and arms** on your controllers, with finger tracking where the
+  controller has it. Show hands only, up to the whole body with walking legs.
+  `body_proof`, `body_show`
+- **Manual reloading** — drop the magazine, take one from your hip, seat it.
+  Pull the magazine out to check it. `manual_reload`
+- **Grenades on your belt**, taken and thrown by hand. `manual_grenades`
+- **Weapon wheel** on the off hand's upper button. `weapon_wheel`
+- **Working rifle scope and scattergun red dot**. `scope`, `red_dot`
 - **Aim decoupling** — the weapon hand aims; the head only decides what you see
 - **Weapon pinned to the controller**, with per-weapon position and angle offsets
 - **Two-handed weapons** — bring the off hand to the foregrip and the gun points
@@ -94,8 +107,6 @@ startup, including per-eye field of view, IPD and render resolution.
   to draw that weapon directly. The three zones cover SiN's three guns, so grip
   does nothing elsewhere and cannot swap your weapon by accident. Tuned per hand
   and built in, so left-handed mode needs no extra setup
-- **Grenades on the off hand's grip**, which nothing else was using — the one
-  spare input on a controller that has none
 - **Recoil compensation**, optional, off by default because it is a balance change
 - **Shots leave the gun, not your face** — the bullet starts at the muzzle and
   travels down the barrel, so sighting works at every range and **you can shoot
@@ -124,6 +135,12 @@ startup, including per-eye field of view, IPD and render resolution.
 
 ### Interface
 
+- **VR settings menu** inside the headset: double-click the move stick
+- **Main menu in a room of its own**, with a matching pause menu. `menu_modern`
+- **Health and ammo on your wrists**, or the game's own HUD, or almost nothing.
+  `hud_mode = immersive | vanilla | hardcore`
+- **Gamepad support** — aim by looking. `input_device`
+- **Image settings** — brightness, contrast, saturation, sharpening
 - **Menus on a world panel** — the 2D menu is projected onto a quad standing in
   front of you at a real distance, with real per-eye depth
 - **Point-and-click menus** — a controller drives the cursor by tracing against
@@ -231,54 +248,37 @@ neither.
 
 ## Controls
 
-Defaults for Oculus Touch-style controllers (also WMR and Pimax for example)
-
-`left_handed = 1` mirrors every pair. Both grips carry the same binding and the
-mod reads them per hand, so they follow it too, with no rebinding.
+For a right-handed player on Touch-style controllers. `left_handed = 1` mirrors
+everything.
 
 | control | action |
 |---|---|
-| Left stick | Move |
-| Right stick | Turn |
-| Right stick, pushed down | Crouch (`turn_stick_crouch`) |
-| Right stick, pushed up | Throw grenade — alternative, off by default (`turn_stick_grenade`) |
-| Left stick click | Open / close menu (double-click by default) |
-| Right stick click | Recentre |
-| Right trigger | Fire |
-| Left trigger | Alt fire |
-| Right A | Jump |
-| Right B | Use |
-| Left X | Reload |
-| Left Y | Flashlight |
-| Weapon-hand grip | Draw the weapon you are reaching for (holster zones) |
-| Off-hand grip | Throw grenade, or the two-handed foregrip — see below |
+| Gun hand trigger | Fire |
+| Gun hand grip + trigger | Alt fire |
+| Gun hand upper button (B) | Reload |
+| Gun hand grip, at a shoulder or hip | Draw that weapon |
+| Gun hand swung down | Melee |
+| Off hand grip | Take a magazine (hip), a grenade (belt) or the foregrip; use anywhere else |
+| Off hand upper button (Y), held | Weapon wheel |
+| Lower buttons (A / X) | Jump |
+| Move stick | Move. Click: recentre. **Double-click: VR settings menu** |
+| Turn stick | Turn. Down: crouch. Double-click: pause menu |
 
-### Grenades on Touch-style controllers
+### Gamepad
 
-Every face button, trigger and stick on a Touch-style controller is already
-spoken for, and the inputs technically still free — the thumbrest, the
-capacitive touch on the face buttons — do not survive the WMR remap.
+| control | action |
+|---|---|
+| RT / RB | Fire / alt fire |
+| LT | Aim down the sights |
+| LB | Grenade |
+| A / B / X / Y | Jump / crouch / use / reload |
+| Left stick click | Inspect the gun; then Y checks the magazine |
+| Right stick click | Melee |
+| D-pad up / left / right | Pistol / rifle / shotgun |
+| Start | Pause menu |
+| Select | Twice: VR settings menu. Held: recentre |
 
-**The off hand's grip carries it**, because nothing else was using it: the
-weapon hand's grip draws from a holster zone, and the other one was idle. On by
-default, no rebinding.
-
-**It stands down when the foregrip wants that grip.** With
-`two_handed_mode = toggle` or `hold` the grip *is* the two-handed control, and
-throwing a grenade every time you steadied your rifle would be worse than having
-no grenade button. Use the turn stick in those modes — its vertical axis is
-otherwise unused, and crouch already takes the bottom half:
-
-```
-off_hand_grenade  = 1      # off-hand grip, unless two_handed_mode takes it
-turn_stick_grenade = 1     # push the turn stick UP instead. Works everywhere
-turn_stick_threshold = 0.65
-```
-
-`sinvr.log` says which is live on every launch, so you never have to guess.
-
-Knuckles, Cosmos and Vive wands need neither — grenade already has the Index
-trackpads, the Cosmos bumpers and the wand's left trackpad click.
+Every button can be changed (`gamepad_a` … `gamepad_start`).
 
 There is also a number of numpad tuning mode for more fine tweaking if needed but these are mostly technical — 
 if you want to adjust weapon positions or body zones by hand.
@@ -308,11 +308,14 @@ improvements: `arcade_reload` (it disables the reload button) and
 | `swap_thumbsticks` | `0` | Swaps move and turn sticks; composes with `left_handed` |
 | `aim_source` | `controller` | The weapon hand aims. `hmd` reverts to the head aiming, as the flat game does |
 | `movement_direction` | `hmd` | What "forward" means when you push the stick |
-| `controller_snap_turn` | `0` | Snap turning instead of smooth |
+| `controller_snap_turn` | `1` | Snap turning instead of smooth |
 | `melee_gesture` | `1` | Swing the weapon hand down to bash |
 | `holster_zones` | `1` | Reach to your body and grip to draw a weapon |
-| `off_hand_grenade` | `1` | Off-hand grip throws grenades. Turns itself off if `two_handed_mode` is `toggle` or `hold` |
-| `holster_grip_cycles` | `0` | Whether a grip *outside* every zone also cycles weapons. Off, so grip is holster-only — SiN's three guns are covered by the three zones. `1` restores cycling |
+| `body_proof` | `2` | Blade's hands and arms. `0` = off, the gun floats |
+| `manual_reload` | `1` | Reload by hand. `0` = the button reloads |
+| `manual_grenades` | `1` | Grenades on your belt. `0` = hold the gun hand's grip |
+| `hud_mode` | `immersive` | `vanilla` or `hardcore` |
+| `single_pass` | `1` | The faster stereo renderer. `0` draws each eye separately |
 | `two_handed` | `1` | Two-handed weapon grip |
 | `physical_crouch` | `1` | Duck by physically ducking |
 | `hud_anchor` | `body` | HUD placed relative to your body. `off` welds it to your view |
@@ -323,7 +326,7 @@ improvements: `arcade_reload` (it disables the reload button) and
 | `shot_from_gun` | `1` | Bullets leave the muzzle instead of your eye. Lets you shoot round corners |
 | `sixdof_body` | `1` | Room-scale walking — your body follows you through the play space |
 | `sixdof_deadzone` | `12.0` | How far you may lean before your body follows |
-| `hand_marker` | `off` | A visible marker on the off hand |
+| `hand_marker` | `auto` | Boxes marking your hands. `auto` shows them only when Blade's hands are off |
 | `positional_max_offset` | — | How far you may physically lean from centre |
 | `positional_collide` | `1` | Stops leaning through walls |
 | `vr_resolution_scale` | `1.0` | Multiplier on the headset's recommended resolution. **The first performance lever** — the scene renders twice, so cost goes with the square |
@@ -503,9 +506,9 @@ compositor.
 > **The DXVK tree is not in this repository.** It is around 900 MB and contains
 > a single file past GitHub's limit, so it is git-ignored rather than committed.
 >
-> What this project adds is in **`dxvk-patch\`**, which is a few hundred lines.
+> What this project changes is in **`dxvk-patch\`**, as one patch against DXVK 3.1.
 > To build it yourself, clone [DXVK](https://github.com/doitsujin/dxvk) into
-> `dxvk-sinvr\`, apply those files, then run `build_dxvk.bat`. Everything else
+> `dxvk-sinvr\`, apply it, then run `build_dxvk.bat`. Everything else
 > in the mod builds without it — you only need this if you want to rebuild
 > `d3d9.dll` rather than use the one in the release.
 
@@ -688,17 +691,19 @@ They are now separated by a depth bias applied only to the interface.
 A scrollbar in the Load list can still flicker very slightly. Raise
 `menu_depth_scale` (default `0.25`) if it bothers you.
 
-### There are no hands
+### ~~There are no hands~~ — FIXED in 2.0.0
 
-The arms are hidden, so the weapon floats.SiN has no standalone hand model at all.
-Each weapon's viewmodel is a single mesh with the arms baked into it,
- which is why they can only be hidden by material and not posed to your controller.
+Blade's own hands and arms now follow your controllers. The launcher makes a copy
+of his model from your game files, with fingers that bend instead of stretching.
 
-### Vive wands cannot use the two-handed grip modes
+### The full body's feet do not follow the floor
 
-`two_handed_mode = toggle` and `hold` need a free grip button, and on Vive wands
-both grips already carry Use and Reload. Wands work fine on the default `auto`
-mode, which needs no button at all.
+With `body_show = full`, the feet are placed at a fixed height, so on stairs and
+slopes they float or sink a little.
+
+### Vive wands have no jump button
+
+The wands have no lower face button, which is where jump now lives.
 
 ### Enemies can occasionally be visible through a wall
 

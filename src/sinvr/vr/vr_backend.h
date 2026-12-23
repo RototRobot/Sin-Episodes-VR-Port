@@ -1,19 +1,22 @@
 // VR runtime abstraction.
 //
-// The concrete backend is OpenVR, because SiN is a 32-bit process and no
-// mainstream OpenXR runtime ships a 32-bit component (SteamVR installs
-// steamxr_win64.json only). Keeping this interface means an OpenXR backend --
-// which would need a 64-bit helper process owning the session -- can be dropped
-// in later without touching the camera code.
+// Two backends: OpenVR (SteamVR), the one the mod shipped with, and OpenXR,
+// which also reaches runtimes that have a 32-bit component of their own.
+// `vr_runtime` in sinvr.cfg picks; CreateVRBackend applies it.
 //
-// Nothing in this header includes openvr.h, so the rest of the mod does not
-// depend on the OpenVR SDK.
+// Nothing in this header includes openvr.h or openxr.h, so the rest of the mod
+// does not depend on either SDK.
 #pragma once
 
 #include <stdint.h>
 #include "../sdk/source_interfaces.h"
 
+struct IDirect3DDevice9;
+struct IDirect3DSurface9;
+
 namespace sinvr {
+
+struct IDirect3DVR9Mirror;
 
 // Source is ~1 unit per inch (the player is 72 units tall = 6 ft), so a metre of
 // real movement is ~39.37 units. Tunable: it is effectively the world-scale
@@ -108,10 +111,32 @@ struct VRInputState
 	bool offHandGrip = false;         // held
 	bool offHandGripPressed = false;  // pressed
 
+	// Physical, by role (2026-12-20 layout -- see OpenVRBackend::UpdateInput).
+	bool weaponTrigger = false;       // held
+	bool offTrigger = false;          // held
+	bool weaponGrip = false;          // held
+	bool weaponGripPressed = false;   // pressed
+	bool weaponMenu = false;          // held: the off hand's upper button
+	bool moveClickPressed = false;    // pressed: the move stick's click
+	bool turnClickPressed = false;    // pressed: the turn stick's click
+
 	bool prevWeapon = false;  // pressed
 	bool flashlight = false;  // pressed
 	bool menu = false;        // pressed
 	bool recenter = false;    // pressed
+
+	// ---- A GAMEPAD (input/gamepad.h) ---------------------------------------
+	//
+	// Set when the state came from a pad, which has a button for each of these
+	// instead of a grip, a holster or a swing.
+	bool pad = false;
+	bool melee = false;       // held
+	bool zoom = false;        // held, or toggled on
+	bool radio = false;       // held
+	bool vrMenu = false;      // pressed: the mod's settings panel
+	int weaponPick = 0;       // pressed: 1 pistol, 2 rifle, 3 shotgun
+	int weaponStep = 0;       // pressed: +1 the next gun, -1 the one before
+	int menuStep = 0;         // pressed: +1 down a menu, -1 up it
 
 	// False when the runtime has no action manifest loaded, no controllers are
 	// on, or IVRInput was unavailable. Everything above is zeroed in that case,
@@ -329,12 +354,32 @@ public:
 	virtual bool SubmitEye( int eye, const VulkanTextureDesc& tex,
 							const EyeBounds& bounds ) = 0;
 
+	// ---- OpenXR's way of taking a frame --------------------------------------
+	//
+	// OpenVR is handed our images; an OpenXR runtime owns the images and wants
+	// them filled. That is a copy inside DXVK, which must not run with the
+	// queue locked, so the backend does its own locking and takes surfaces.
+	// When WantsSurfaces is true the Present hook calls these two instead of
+	// PreSubmit / SubmitEye / PostSubmit.
+	virtual bool WantsSurfaces() const { return false; }
+	// Every Present, before anything else. The first call makes the session.
+	virtual void PrepareDevice( IDirect3DVR9Mirror*, IDirect3DDevice9* ) {}
+	// False only for a real failure; "no session yet" is not one.
+	virtual bool SubmitSurfaces( IDirect3DSurface9* const /*surfaces*/[2],
+								 const EyeBounds /*bounds*/[2] )
+	{
+		return false;
+	}
+
 	// ---- submission safety (2026-09-13) -- see OpenVRBackend --------------
 	//
 	// True while frames should NOT go to the runtime: the headset is in
 	// standby, a fault inside the runtime was just caught, or the compositor's
 	// GPU is not the game's. The frame loop (BeginFrame) keeps running.
 	virtual bool SubmitPaused() const { return false; }
+	// Counts each time the headset is put on (its proximity sensor goes from
+	// idle or standby to in use). The first reading is not counted.
+	virtual unsigned int HeadsetPutOnCount() const { return 0; }
 
 	// Once, on the first stereo submit: is SteamVR's compositor on the Vulkan
 	// GPU DXVK created the game's device on? False only on a confirmed
@@ -361,6 +406,17 @@ public:
 	}
 	virtual bool HapticsBound() const { return false; }
 
+	// Finger curl for one physical hand, from SteamVR's skeletal summary:
+	// [0] thumb .. [4] pinky, 0 straight, 1 curled into the palm. Index
+	// Knuckles report real fingers, Touch controllers capacitive estimates,
+	// wands an animation from the grip and trigger. False when unbound or the
+	// hand is not tracked -- the caller keeps its last curl.
+	virtual bool FingerCurl( int hand, float curl[5] ) const
+	{
+		(void)hand; (void)curl;
+		return false;
+	}
+
 	// Human-readable reason Init() failed, for the log.
 	virtual const char* LastError() const = 0;
 
@@ -385,5 +441,12 @@ public:
 };
 
 IVRBackend* CreateOpenVRBackend();
+
+// Hands the start-up settings to the OpenXR side (openxr_backend.cpp). Call as
+// soon as the config is read: DXVK may already be waiting for the answer.
+void ConfigureVRRuntime( const char* runtime, const char* runtimeJson, bool submitFrames );
+
+// The backend vr_runtime asks for: OpenXR if it started, otherwise OpenVR.
+IVRBackend* CreateVRBackend();
 
 } // namespace sinvr

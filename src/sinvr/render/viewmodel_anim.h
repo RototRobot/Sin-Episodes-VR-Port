@@ -275,9 +275,16 @@ public:
 	bool JustStarted() const { return m_justStarted; }
 	AnimCategory JustStartedCategory() const { return m_justStartedCat; }
 	const char* JustStartedName() const { return m_justStartedName; }
+	// The category of the sequence the game had BEFORE the one that started this
+	// frame. A reload is more than one sequence on some guns (the scattergun
+	// plays reload_start then clip_reload1), so "a reload began" is a step INTO
+	// the reload category from outside it, not every reload sequence.
+	AnimCategory JustStartedPrevCategory() const { return m_justStartedPrevCat; }
 
 	// Model name for any entity's m_nModelIndex, shared so callers do not need
 	// their own IVModelInfo binding.
+	ModelInfo& Models() { return m_modelInfo; }
+
 	const char* LookupModelName( int modelIndex )
 	{
 		return m_modelInfo.NameForIndex( modelIndex );
@@ -335,6 +342,12 @@ public:
 	// UNKNOWN READS AS ARMED, which is the opposite of WeaponInHand()'s
 	// convention and is correct here: if we cannot tell, draw nothing rather
 	// than put a box over a gun.
+	// On a gamepad nobody swings or reloads by hand, so the game's own melee and
+	// reload animations play whatever the settings say.
+	void SetPlayGestures( bool on ) { m_playGestures = on; }
+	// The gun is at rest: nothing is moving its parts.
+	bool AtRest() const { return m_gameCat == kAnimIdle; }
+
 	bool Unarmed() const
 	{
 		return m_bound && m_offWeaponHandle >= 0 && !m_weaponHandleValid;
@@ -395,6 +408,8 @@ public:
 
 		if ( changed )
 		{
+			m_justStartedPrevCat = m_gameCat;
+			m_gameCat = cat;
 			++m_transitions;
 			if ( cat == kAnimFire )
 				m_justStartedFiring = true;
@@ -458,6 +473,8 @@ private:
 
 	bool ShouldSuppress( AnimCategory c ) const
 	{
+		if ( m_playGestures && ( c == kAnimMelee || c == kAnimReload ) )
+			return false;
 		switch ( c )
 		{
 			case kAnimMelee:  return m_settings.suppressMelee;
@@ -533,6 +550,7 @@ private:
 			 m_idleSeq >= 0 ? m_table->names[m_idleSeq] : "NOT FOUND -- cannot suppress" );
 	}
 
+	bool m_playGestures = false;
 	ViewModelAnimSettings m_settings;
 	ModelInfo m_modelInfo;
 
@@ -561,6 +579,8 @@ private:
 	bool m_justStartedFiring = false;
 	bool m_justStarted = false;
 	AnimCategory m_justStartedCat = kAnimUnknown;
+	AnimCategory m_justStartedPrevCat = kAnimUnknown;
+	AnimCategory m_gameCat = kAnimUnknown;   // the category of m_lastGameSeq
 	const char* m_justStartedName = nullptr;
 	unsigned int m_countByCategory[kAnimGrenade + 1] = { 0 };
 };

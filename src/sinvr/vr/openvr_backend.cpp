@@ -307,16 +307,13 @@ public:
 	{
 		return m_settings.leftHanded != m_settings.swapThumbsticks;
 	}
-	bool StickClicksSwapped() const override
-	{
-		return ThumbsticksSwapped() && m_stickClicksResolved;
-	}
+	// The clicks always travel with their sticks now (they are read per hand).
+	bool StickClicksSwapped() const override { return ThumbsticksSwapped(); }
 	const char* StickClickName( int hand ) const override
 	{
-		if ( !m_stickClicksResolved )
-			return "(not resolved)";
-		return ( hand == kHandRight ) ? m_stickClickName[kHandRight]
-				                              : m_stickClickName[kHandLeft];
+		const int moveHand = ThumbsticksSwapped() ? kHandRight : kHandLeft;
+		return hand == moveHand ? "recentre (double: VR menu)"
+								: "flashlight (double: pause)";
 	}
 	bool IsReady() const override { return m_system != nullptr; }
 	const char* Name() const override { return "OpenVR"; }
@@ -337,11 +334,13 @@ public:
 	bool SubmitBothEyes( const VulkanTextureDesc& tex ) override;
 	bool SubmitEye( int eye, const VulkanTextureDesc& tex, const EyeBounds& bounds ) override;
 	bool SubmitPaused() const override;
+	unsigned int HeadsetPutOnCount() const override { return m_putOnCount; }
 	bool CheckOutputDevice( const VulkanTextureDesc& tex ) override;
 	void LogSubmitSafety() override;
 	unsigned long LastFaultTickMs() const override { return m_lastFaultMs; }
 	const char* LastFaultWhere() const override { return m_lastFaultWhere; }
 	bool Vibrate( int hand, float seconds, float frequency, float amplitude ) override;
+	bool FingerCurl( int hand, float curl[5] ) const override;
 	bool HapticsBound() const override
 	{
 		return m_input && m_actions.haptic != vr::k_ulInvalidActionHandle;
@@ -392,27 +391,25 @@ private:
 
 	struct Actions
 	{
-		vr::VRActionHandle_t move = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t turn = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t attack = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t attack2 = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t jump = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t use = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t reload = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t crouch = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t nextWeapon = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t prevWeapon = vr::k_ulInvalidActionHandle;
-		// (the two per-hand DEVICE handles live in m_handSource, below --
-		//  they are input sources, not actions)
-		vr::VRActionHandle_t flashlight = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t menu = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t recenter = vr::k_ulInvalidActionHandle;
-		vr::VRActionHandle_t grenade = vr::k_ulInvalidActionHandle;
+		// PHYSICAL inputs, each bound on both hands and read per hand (the
+		// per-hand DEVICE handles live in m_handSource, below). What a button
+		// MEANS is decided in UpdateInput by role -- gun hand or off hand --
+		// so left-handed play needs no second binding and no handle swapping.
+		vr::VRActionHandle_t stick = vr::k_ulInvalidActionHandle;
+		vr::VRActionHandle_t stickClick = vr::k_ulInvalidActionHandle;
+		vr::VRActionHandle_t trigger = vr::k_ulInvalidActionHandle;
+		vr::VRActionHandle_t grip = vr::k_ulInvalidActionHandle;
+		vr::VRActionHandle_t buttonA = vr::k_ulInvalidActionHandle;   // lower: A / X
+		vr::VRActionHandle_t buttonB = vr::k_ulInvalidActionHandle;   // upper: B / Y
 		// Output, not input: one vibration action bound to both hands, aimed at
 		// a hand per call by restricting it to that hand's input source.
 		vr::VRActionHandle_t haptic = vr::k_ulInvalidActionHandle;
+		vr::VRActionHandle_t skeleton[2] = { vr::k_ulInvalidActionHandle,
+												vr::k_ulInvalidActionHandle };
 	} m_actions;
 	unsigned int m_hapticErrors = 0;
+	mutable unsigned int m_curlFails[2] = { 0, 0 };
+	mutable unsigned int m_curlOk[2] = { 0, 0 };
 
 	// Which ACTION sits on each stick's click, discovered from the live
 	// bindings rather than assumed. See DiscoverStickClicks.
@@ -475,6 +472,7 @@ private:
 
 	int m_activity = -2;             // last EDeviceActivityLevel read; -2 = never read
 	int m_activityClass = -1;        // 0 in use, 1 idle, 2 standby, 3 unknown
+	unsigned int m_putOnCount = 0;   // idle/standby -> in use transitions
 	bool m_sawAwakeHmd = false;      // a non-standby level has been seen this session
 	bool m_canRender = false;
 	bool m_haveCanRender = false;
@@ -1196,20 +1194,12 @@ bool OpenVRBackend::InitInput()
 	// A handle that fails to resolve stays invalid and its action simply never
 	// fires, so one typo in the manifest costs that action and nothing else.
 	struct { const char* path; vr::VRActionHandle_t* out; } wanted[] = {
-		{ "/actions/sinvr/in/Move",       &m_actions.move },
-		{ "/actions/sinvr/in/Turn",       &m_actions.turn },
-		{ "/actions/sinvr/in/Attack",     &m_actions.attack },
-		{ "/actions/sinvr/in/Attack2",    &m_actions.attack2 },
-		{ "/actions/sinvr/in/Jump",       &m_actions.jump },
-		{ "/actions/sinvr/in/Use",        &m_actions.use },
-		{ "/actions/sinvr/in/Reload",     &m_actions.reload },
-		{ "/actions/sinvr/in/Crouch",     &m_actions.crouch },
-		{ "/actions/sinvr/in/NextWeapon", &m_actions.nextWeapon },
-		{ "/actions/sinvr/in/PrevWeapon", &m_actions.prevWeapon },
-		{ "/actions/sinvr/in/Flashlight", &m_actions.flashlight },
-		{ "/actions/sinvr/in/Grenade", &m_actions.grenade },
-		{ "/actions/sinvr/in/Menu",       &m_actions.menu },
-		{ "/actions/sinvr/in/Recenter",   &m_actions.recenter },
+		{ "/actions/sinvr/in/Stick",      &m_actions.stick },
+		{ "/actions/sinvr/in/StickClick", &m_actions.stickClick },
+		{ "/actions/sinvr/in/Trigger",    &m_actions.trigger },
+		{ "/actions/sinvr/in/Grip",       &m_actions.grip },
+		{ "/actions/sinvr/in/ButtonA",    &m_actions.buttonA },
+		{ "/actions/sinvr/in/ButtonB",    &m_actions.buttonB },
 	};
 
 	int failed = 0;
@@ -1264,6 +1254,69 @@ bool OpenVRBackend::InitInput()
 	{
 		Log( "openvr: haptics ready (/actions/sinvr/out/Haptic, both hands)" );
 	}
+
+	// Hand skeletons, for finger curl -- separate too, for the same reason.
+	const char* skel[2] = { "/actions/sinvr/in/HandSkeletonLeft",
+							"/actions/sinvr/in/HandSkeletonRight" };
+	int skelBound = 0;
+	for ( int h = 0; h < 2; ++h )
+	{
+		if ( m_input->GetActionHandle( skel[h], &m_actions.skeleton[h] ) != vr::VRInputError_None )
+			m_actions.skeleton[h] = vr::k_ulInvalidActionHandle;
+		if ( m_actions.skeleton[h] != vr::k_ulInvalidActionHandle )
+			++skelBound;
+	}
+	if ( skelBound == 2 )
+		Log( "openvr: hand skeletons ready (finger curl, both hands)" );
+	else
+		LogWarn( "openvr: no hand skeleton actions in the manifest -- Blade's fingers stay "
+				 "open. Copy the mod's actions\\ folder over the old one." );
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Finger curl from the skeletal SUMMARY, not the bone transforms: five numbers
+// are all a hand on someone else's skeleton can use. FromAnimation, because
+// every controller supplies it (wands animate it from grip and trigger);
+// FromDevice is Knuckles-only.
+//-----------------------------------------------------------------------------
+bool OpenVRBackend::FingerCurl( int hand, float curl[5] ) const
+{
+	const int h = ( hand == kHandRight ) ? 1 : 0;
+	if ( !m_input || m_actions.skeleton[h] == vr::k_ulInvalidActionHandle )
+		return false;
+	// Why a read failed, the first few times per hand: an inactive action means
+	// SteamVR's binding for this game has no skeleton in it (a custom binding
+	// saved before the skeleton existed wins over the mod's default); an error
+	// code means the request itself is wrong.
+	const auto why = [&]( const char* what, int err, bool active ) {
+		if ( m_curlFails[h]++ < 3 )
+			LogWarn( "openvr: finger curl, %s hand: %s (error %d, active %d)%s",
+					 h ? "right" : "left", what, err, active ? 1 : 0,
+					 ( !err && !active ) ? " -- the binding SteamVR loaded for this game has no "
+										   "hand skeleton; reset it to the default"
+										 : "" );
+	};
+	vr::InputSkeletalActionData_t a = {};
+	const vr::EVRInputError ea =
+		m_input->GetSkeletalActionData( m_actions.skeleton[h], &a, sizeof( a ) );
+	if ( ea != vr::VRInputError_None || !a.bActive )
+	{
+		why( "skeleton action not usable", (int)ea, a.bActive );
+		return false;
+	}
+	vr::VRSkeletalSummaryData_t s = {};
+	const vr::EVRInputError es = m_input->GetSkeletalSummaryData(
+		m_actions.skeleton[h], vr::VRSummaryType_FromAnimation, &s );
+	if ( es != vr::VRInputError_None )
+	{
+		why( "summary read failed", (int)es, true );
+		return false;
+	}
+	if ( m_curlOk[h]++ == 0 )
+		Log( "openvr: finger curl, %s hand: first read OK", h ? "right" : "left" );
+	for ( int f = 0; f < 5; ++f )
+		curl[f] = s.flFingerCurl[f];
 	return true;
 }
 
@@ -1299,217 +1352,77 @@ bool OpenVRBackend::Vibrate( int hand, float seconds, float frequency, float amp
 }
 
 //-----------------------------------------------------------------------------
-// Which action does each stick's CLICK carry?
-//
-// The click on a stick should travel with that stick when the sticks swap.
-// WHICH action that is varies by controller, and it is a property of the
-// BINDING rather than of the manifest -- so it cannot be hard-coded without
-// being wrong somewhere. The shipped files prove the point:
-//
-//   Knuckles / Touch / Cosmos   left click = Menu    right click = Recenter
-//   Vive wands                  left click = Crouch  right click = Jump
-//
-// Wands have eight physical inputs to cover more actions than that, so
-// Recenter is not bound on them at all. A hard-coded Menu/Recenter swap
-// would there read Menu from an unbound action and cost the player their
-// menu button, to move a click that was never on a stick.
-//
-// So ask the runtime. GetActionBindingInfo reports the device, input path,
-// mode and slot each action is really bound to, which makes "the click on
-// the left stick" a question with a real answer on any controller -- and one
-// that stays right when a player rebinds in SteamVR, which a hard-coded pair
-// would silently invalidate.
-//
-// DEFERRED, NEVER REFUSED. Bindings are not loaded for the first frames, so
-// an early call legitimately returns nothing. This project has already lost
-// a session to the opposite habit -- the viewmodel was dead because
-// GetMaxEntities was sanity-checked before any map, read 0, and latched a
-// permanent refusal. This retries until it succeeds and only then latches.
+// Is every physical action bound in the profile SteamVR loaded? Deferred,
+// never refused: bindings arrive a few frames after the manifest, so this
+// retries until the runtime answers and then reports once. An unbound action
+// is a dead button -- it once cost the holsters silently -- so it is named.
 void OpenVRBackend::DiscoverStickClicks()
 {
 	if ( m_stickClicksResolved || !m_input )
 		return;
-
-	// Bounded so a controller that never reports a stick does not retry
-	// forever at 90 Hz. Generous: this is frames, and bindings can take a
-	// second or two to arrive after the manifest is set.
 	if ( ++m_stickDiscoveryTries > 900 )
 	{
-		if ( !m_stickClicksLogged )
-		{
-			m_stickClicksLogged = true;
-			Log( "sticks: no stick CLICK found on either hand after %u tries -- "
-					  "the sticks will still swap, the clicks will not",
-					  m_stickDiscoveryTries );
-		}
+		m_stickClicksResolved = true;
+		Log( "bindings: SteamVR never reported the bindings -- not checked" );
 		return;
 	}
-
 	struct Named
 	{
 		const char* name;
 		vr::VRActionHandle_t handle;
 	};
-	const Named candidates[] = {
-		{ "Menu", m_actions.menu },       { "Recenter", m_actions.recenter },
-		{ "Crouch", m_actions.crouch },   { "Jump", m_actions.jump },
-		{ "Use", m_actions.use },         { "Reload", m_actions.reload },
-		{ "NextWeapon", m_actions.nextWeapon },
-		{ "PrevWeapon", m_actions.prevWeapon },
-		{ "Flashlight", m_actions.flashlight },
-		{ "Grenade", m_actions.grenade },
+	const Named all[] = {
+		{ "Stick", m_actions.stick },       { "StickClick", m_actions.stickClick },
+		{ "Trigger", m_actions.trigger },   { "Grip", m_actions.grip },
+		{ "ButtonA", m_actions.buttonA },   { "ButtonB", m_actions.buttonB },
 	};
-
-	// Case-insensitive substring. The exact strings the runtime returns are
-	// not specified by the header, so match tolerantly and LOG what came
-	// back -- reading the header alone has been wrong here before.
-	const auto has = []( const char* haystack, const char* needle ) -> bool {
-		if ( !haystack || !needle || !*needle )
-			return false;
-		for ( const char* p = haystack; *p; ++p )
-		{
-			const char* a = p;
-			const char* b = needle;
-			while ( *a && *b &&
-				  ( *a | 0x20 ) == ( *b | 0x20 ) )
-			{
-				++a;
-				++b;
-			}
-			if ( !*b )
-				return true;
-		}
-		return false;
-	};
-
-	vr::VRActionHandle_t found[2] = { vr::k_ulInvalidActionHandle,
-					  vr::k_ulInvalidActionHandle };
-	const char* foundName[2] = { "", "" };
-	bool sawAnyBinding = false;
-
-	const char* unbound[16] = {};
-	int unboundCount = 0;
-
-	for ( const Named& cand : candidates )
+	char unbound[160] = {};
+	char perHand[160] = {};
+	bool any = false;
+	for ( const Named& a : all )
 	{
-		if ( cand.handle == vr::k_ulInvalidActionHandle )
+		if ( a.handle == vr::k_ulInvalidActionHandle )
 			continue;
-
 		vr::InputBindingInfo_t info[8] = {};
-		uint32_t returned = 0;
-		if ( m_input->GetActionBindingInfo( cand.handle, info, sizeof( info[0] ),
-					                                    8, &returned ) !=
-				 vr::VRInputError_None )
+		uint32_t n = 0;
+		if ( m_input->GetActionBindingInfo( a.handle, info, sizeof( info[0] ), 8, &n ) !=
+			 vr::VRInputError_None )
 			continue;
-
-		// An action DECLARED in the manifest but bound to nothing in the
-		// active profile. Collected here because this loop already asks the
-		// runtime the exact question, and reported below -- see the note at
-		// the report itself for why it is worth a log line.
-		if ( returned == 0 && unboundCount < 16 )
-			unbound[unboundCount++] = cand.name;
-
-		for ( uint32_t i = 0; i < returned; ++i )
+		if ( n == 0 )
 		{
-			sawAnyBinding = true;
-
-			// Logged once, in full, because these strings are the evidence
-			// for every match below and are not documented anywhere.
-			LogDebug( "sticks: %-11s dev='%s' input='%s' mode='%s' slot='%s' type='%s'",
-					  cand.name, info[i].rchDevicePathName, info[i].rchInputPathName,
-					  info[i].rchModeName, info[i].rchSlotName,
-					  info[i].rchInputSourceType );
-
-			// A stick by any of its names, and specifically its CLICK.
-			// Trackpads count: on wands that is the stick.
-			const bool onStick =
-				has( info[i].rchInputPathName, "joystick" ) ||
-				has( info[i].rchInputPathName, "thumbstick" ) ||
-				has( info[i].rchInputPathName, "trackpad" ) ||
-				has( info[i].rchInputSourceType, "joystick" ) ||
-				has( info[i].rchInputSourceType, "trackpad" );
-			// The stick's PRESS, by whichever activation. A double-click is
-			// still the stick being pressed -- matching only "click" would
-			// silently fail to find an action bound that way, and the swap
-			// takes both clicks or neither, so one miss disables it entirely.
-			const bool onPress =
-				has( info[i].rchSlotName, "click" ) ||
-				has( info[i].rchSlotName, "double" ) ||
-				has( info[i].rchSlotName, "long" );
-			if ( !onStick || !onPress )
-				continue;
-
-			const int hand = has( info[i].rchDevicePathName, "/right" )
-					  ? kHandRight
-					  : ( has( info[i].rchDevicePathName, "/left" )
-						  ? kHandLeft : -1 );
-			if ( hand < 0 )
-				continue;
-			if ( found[hand] == vr::k_ulInvalidActionHandle )
-			{
-				found[hand] = cand.handle;
-				foundName[hand] = cand.name;
-			}
+			if ( unbound[0] )
+				strncat_s( unbound, ", ", _TRUNCATE );
+			strncat_s( unbound, a.name, _TRUNCATE );
+			continue;
+		}
+		any = true;
+		bool left = false, right = false;
+		for ( uint32_t i = 0; i < n; ++i )
+		{
+			LogDebug( "bindings: %-10s dev='%s' input='%s' mode='%s' slot='%s'", a.name,
+					  info[i].rchDevicePathName, info[i].rchInputPathName, info[i].rchModeName,
+					  info[i].rchSlotName );
+			if ( strstr( info[i].rchDevicePathName, "left" ) )
+				left = true;
+			if ( strstr( info[i].rchDevicePathName, "right" ) )
+				right = true;
+		}
+		if ( !left || !right )
+		{
+			if ( perHand[0] )
+				strncat_s( perHand, ", ", _TRUNCATE );
+			strncat_s( perHand, a.name, _TRUNCATE );
 		}
 	}
-
-	// BOTH, or neither. One stick click swapping into an action the other
-	// stick does not carry would put two functions on one button and strand
-	// the other -- worse than not swapping at all.
-	if ( found[kHandLeft] == vr::k_ulInvalidActionHandle ||
-		 found[kHandRight] == vr::k_ulInvalidActionHandle )
-	{
-		if ( sawAnyBinding && !m_stickClicksLogged && m_stickDiscoveryTries > 120 )
-		{
-			m_stickClicksLogged = true;
-			Log( "sticks: bindings are loaded but only %s stick carries a click "
-					  "-- sticks will swap, clicks will not",
-					  ( found[kHandLeft] != vr::k_ulInvalidActionHandle ) ? "the left"
-						  : ( found[kHandRight] != vr::k_ulInvalidActionHandle )
-							  ? "the right" : "neither" );
-		}
-		return;
-	}
-
-	m_stickClick[kHandLeft] = found[kHandLeft];
-	m_stickClick[kHandRight] = found[kHandRight];
-	strncpy_s( m_stickClickName[kHandLeft], foundName[kHandLeft], _TRUNCATE );
-	strncpy_s( m_stickClickName[kHandRight], foundName[kHandRight], _TRUNCATE );
+	if ( !any && m_stickDiscoveryTries < 900 )
+		return;   // not loaded yet
 	m_stickClicksResolved = true;
-	Log( "sticks: stick clicks resolved from the live bindings -- "
-			  "left=%s right=%s (after %u frames)",
-			  m_stickClickName[kHandLeft], m_stickClickName[kHandRight],
-			  m_stickDiscoveryTries );
-
-	// ---- ACTIONS THE PROFILE BINDS TO NOTHING ------------------------------
-	//
-	// This exists because an unbound action once cost a whole feature silently.
-	// `Crouch` moved off the grip onto the turn stick, its binding was removed
-	// from all four profiles, and the handedness mirror `pick(NextWeapon,
-	// Crouch)` was left in place -- so in left-handed mode the grip read a
-	// permanently dead action and the HOLSTERS stopped working. Nothing failed,
-	// nothing logged, and the zones kept reporting themselves as healthy
-	// because they were: the button was the part that had gone.
-	//
-	// A declared-but-unbound action is not automatically a bug -- it is a
-	// perfectly normal way to retire one. It IS a bug the moment code still
-	// reads it. So this reports rather than warns, and the pairing in
-	// UpdateInput is what has to stay honest about it.
-	if ( unboundCount > 0 )
-	{
-		char list[256] = {};
-		for ( int i = 0; i < unboundCount; ++i )
-		{
-			if ( i )
-				strncat_s( list, ", ", _TRUNCATE );
-			strncat_s( list, unbound[i], _TRUNCATE );
-		}
-		Log( "bindings: %d action(s) declared in the manifest but bound to "
-			 "NOTHING in this profile: %s. That is fine for a retired action "
-			 "and a silent dead end for anything still reading it -- check "
-			 "UpdateInput does not pick() against these.",
-			 unboundCount, list );
-	}
+	Log( "bindings: physical controls checked after %u frame(s) -- unbound: %s; on one hand "
+		 "only: %s",
+		 m_stickDiscoveryTries, unbound[0] ? unbound : "none", perHand[0] ? perHand : "none" );
+	if ( unbound[0] || perHand[0] )
+		LogWarn( "bindings: SteamVR loaded a binding without every control on both hands -- "
+				 "if this game was rebound in SteamVR, reset it to the default" );
 }
 
 void OpenVRBackend::UpdateInput()
@@ -1607,197 +1520,70 @@ void OpenVRBackend::UpdateInput()
 		y = a.y;
 	};
 
-	// ---- left-handed mirroring ---------------------------------------------
-	//
-	// The manifest binds every action to one PHYSICAL hand, so swapping which
-	// hand aims is only half of being left-handed: the trigger under your
-	// shooting finger was still alt-fire, and the stick under your aiming thumb
-	// still turned instead of moving.
-	//
-	// Swap the ACTION HANDLE, not the resulting flag. The first version swapped
-	// the booleans afterwards, which quietly mixed two different kinds of value:
-	// `use` is a HELD flag driving +use/-use, while `flashlight` is a rising
-	// EDGE driving a one-shot impulse. Exchanging those gave a `use` true for a
-	// single frame and a `flashlight` that re-fired every frame it was held.
-	// Swapping the handle keeps held-vs-pressed attached to the MEANING and
-	// only changes which physical button feeds it.
-	//
-	// Pairs are the buttons that occupy mirrored positions on the two hands.
-	const bool lh = m_settings.leftHanded;
-	const auto pick = [lh]( vr::VRActionHandle_t rightHanded,
-							vr::VRActionHandle_t mirrored ) {
-		return lh ? mirrored : rightHanded;
+	const auto analogOnHand = [&]( vr::VRActionHandle_t h, int hand, float& x, float& y ) {
+		x = 0.0f;
+		y = 0.0f;
+		if ( h == vr::k_ulInvalidActionHandle )
+			return;
+		const vr::VRInputValueHandle_t dev =
+			( hand == kHandLeft || hand == kHandRight ) ? m_handSource[hand]
+														: vr::k_ulInvalidInputValueHandle;
+		vr::InputAnalogActionData_t a = {};
+		if ( m_input->GetAnalogActionData( h, &a, sizeof( a ), dev ) != vr::VRInputError_None ||
+			 !a.bActive )
+			return;
+		x = a.x;
+		y = a.y;
 	};
 
-	// ---- thumbstick swap ---------------------------------------------
+	// ---- roles ---------------------------------------------------------------
 	//
-	// A second, independent axis that COMPOSES with handedness by XOR.
-	// `left_handed` mirrors every pair at once, so it already moves the
-	// sticks along with the triggers and buttons; this flips the stick
-	// group once more on top of that:
+	// The layout (2026-12-20), named for the player's roles rather than for a
+	// physical hand -- so it mirrors for left-handed play by itself:
 	//
-	//   left_handed=0 swap=0   move LEFT  turn RIGHT
-	//   left_handed=0 swap=1   move RIGHT turn LEFT
-	//   left_handed=1 swap=0   move RIGHT turn LEFT
-	//   left_handed=1 swap=1   move LEFT  turn RIGHT, triggers still mirrored
+	//   gun hand   trigger         fire;  grip + trigger: alt fire
+	//              grip            holster draw in a zone; held alone: grenade
+	//              upper (B / Y)   reload (drops the magazine)
+	//   off hand   grip            magazine at the hip, the foregrip, else use
+	//              grip twice      police radio (held from the second press)
+	//              upper (B / Y)   weapon wheel, held
+	//   both       lower (A / X)   jump
+	//   move stick                 move; click recentres, double-click VR menu
+	//   turn stick                 turn, down crouches, up zooms; click toggles
+	//                              the flashlight, double-click pauses
 	//
-	// XOR rather than an override is what makes the two commutative: both
-	// readings of "swap the thumbsticks" land on the same control, so
-	// neither setting has to know the other exists.
+	// Which stick moves follows left_handed XOR swap_thumbsticks, as before. The
+	// buttons follow the gun hand. GameInput turns these into game commands.
 	DiscoverStickClicks();
-	const bool stickSwap = ( m_settings.leftHanded != m_settings.swapThumbsticks );
-	const auto pickStick = [stickSwap]( vr::VRActionHandle_t rightHanded,
-				                                   vr::VRActionHandle_t mirrored ) {
-		return stickSwap ? mirrored : rightHanded;
-	};
+	const int W = m_settings.leftHanded ? kHandLeft : kHandRight;
+	const int O = ( W == kHandLeft ) ? kHandRight : kHandLeft;
+	const int moveHand = ThumbsticksSwapped() ? kHandRight : kHandLeft;
+	const int turnHand = ( moveHand == kHandLeft ) ? kHandRight : kHandLeft;
+	VRInputState& s = m_inputState;
 
-	// The stick CLICKS trade places with their sticks. Applied as a remap
-	// of whichever two actions the live bindings put there -- Menu and
-	// Recenter on stick controllers, Crouch and Jump on Vive wands -- so
-	// this needs no per-controller special case and leaves every action
-	// that is not on a stick click exactly where it was. Composes AFTER
-	// the handedness mirror: `pick` decides which action a slot reads,
-	// then this moves the two stick clicks.
-	//
-	// A no-op until discovery succeeds, so an unresolved binding costs the
-	// click swap and never the button.
-	const bool clickSwap = stickSwap && m_stickClicksResolved;
-	const auto stickClick = [&]( vr::VRActionHandle_t h ) {
-		if ( !clickSwap )
-			return h;
-		if ( h == m_stickClick[kHandLeft] )
-			return m_stickClick[kHandRight];
-		if ( h == m_stickClick[kHandRight] )
-			return m_stickClick[kHandLeft];
-		return h;
-	};
+	analogOnHand( m_actions.stick, moveHand, s.moveX, s.moveY );
+	analogOnHand( m_actions.stick, turnHand, s.turnX, s.turnY );
 
-	// Stick POSITION needs no discovery: every shipped binding puts Move on
-	// the left and Turn on the right, and a player who rebinds that has
-	// already chosen their layout.
-	analog( pickStick( m_actions.move, m_actions.turn ),
-			m_inputState.moveX, m_inputState.moveY );
-	analog( pickStick( m_actions.turn, m_actions.move ),
-			m_inputState.turnX, m_inputState.turnY );
+	s.weaponTrigger = digitalHeldOnHand( m_actions.trigger, W );
+	s.offTrigger = digitalHeldOnHand( m_actions.trigger, O );
+	s.weaponGrip = digitalHeldOnHand( m_actions.grip, W );
+	s.weaponGripPressed = digitalPressedOnHand( m_actions.grip, W );
+	s.offHandGrip = digitalHeldOnHand( m_actions.grip, O );
+	s.offHandGripPressed = digitalPressedOnHand( m_actions.grip, O );
 
-	// stickClick() wraps every one of these, not just the pair that happens
-	// to be on the sticks today: which actions those are is discovered, so
-	// naming them here would reintroduce exactly the hard-coding it avoids.
-	// It is identity for anything not on a stick click.
-	m_inputState.attack = digitalHeld( stickClick( pick( m_actions.attack, m_actions.attack2 ) ) );
-	m_inputState.attack2 = digitalHeld( stickClick( pick( m_actions.attack2, m_actions.attack ) ) );
-	// Jump and reload travel with the STICK group, not with handedness.
-	//
-	// Jump belongs under the thumb that is NOT steering -- that is the
-	// gamepad convention it inherits (move on the left stick, jump on the
-	// right thumb), and it is what makes jumping while running possible at
-	// all. Following left_handed alone broke that: a left-handed player who
-	// swapped the sticks back got movement and jump on the SAME thumb.
-	//
-	// So they take stickSwap, which is the composed answer to "which hand
-	// steers", rather than lh, which is the answer to "which hand shoots".
-	// Use and flashlight deliberately stay on lh: they are not stick-thumb
-	// actions and nothing about steering changes where they want to be.
-	m_inputState.jump = digitalHeld( stickClick( pickStick( m_actions.jump, m_actions.reload ) ) );
-	m_inputState.reload = digitalHeld( stickClick( pickStick( m_actions.reload, m_actions.jump ) ) );
-	m_inputState.use = digitalHeld( stickClick( pick( m_actions.use, m_actions.flashlight ) ) );
-	// ---- CROUCH AND NEXTWEAPON ARE NOT A PAIR ANY MORE ---------------------
-	//
-	// They used to be: Crouch sat on the LEFT grip and NextWeapon on the RIGHT,
-	// so mirroring them was exactly right -- the grip followed the weapon hand
-	// without a manifest change, which is what holster_zones.h is built on.
-	//
-	// Then crouch moved off the grip onto the turn stick, and the Crouch
-	// BINDING was removed from all four profiles while the pair was left in
-	// place. `Crouch` is now declared in the manifest and bound in none of them,
-	// so with left_handed = 1 the mirror swapped a working action for a
-	// permanently dead one:
-	//
-	//     nextWeapon -> Crouch      unbound  -> the grip did NOTHING,
-	//                                           so holsters and invnext died
-	//     crouch     -> NextWeapon  right grip -> and squeezing the OFF hand
-	//                                           crouched the player
-	//
-	// Both symptoms, one cause. A pair is only a pair while BOTH halves are
-	// bound; mirroring against an unbound action can only ever produce a dead
-	// slot, so these now read their own action like PrevWeapon does.
-	//
-	// The weapon hand keeps its grip because the BINDINGS carry it now -- the
-	// three stick profiles bind NextWeapon on both grips, so the action exists
-	// on whichever hand is the weapon hand. That is the right place for it:
-	// which physical button an action lives on is a binding question, and
-	// answering it in code is what produced this bug.
-	m_inputState.crouch = digitalHeld( stickClick( m_actions.crouch ) );
-
-	m_inputState.flashlight = digitalPressed( stickClick( pick( m_actions.flashlight, m_actions.use ) ) );
-
-	// ---- THE GRIP FOLLOWS THE WEAPON HAND, BY DEVICE ------------------------
-	//
-	// Bound on BOTH grips in the manifest and read from ONE of them: whichever
-	// hand `left_handed` says holds the weapon. Reaching into a holster zone is
-	// done with the weapon hand, so the button that takes the weapon has to be
-	// on that same hand -- squeezing the other one is a different gesture.
-	//
-	// Doing it by device rather than by swapping action handles is the whole
-	// lesson from the holster outage: a static binding file cannot know which
-	// hand is the weapon hand, so it should not be asked. It binds the control
-	// on both, and the runtime is asked which hand pressed it.
-	//
-	// The off hand's grip is therefore INERT rather than free. If it should do
-	// something later, give it its own action restricted to the OTHER hand --
-	// the same mechanism, pointed the other way.
-	m_inputState.nextWeapon = digitalPressedOnHand(
-		stickClick( m_actions.nextWeapon ),
-		m_settings.leftHanded ? kHandLeft : kHandRight );
-
-	// The OTHER hand's grip, from the same action. See VRInputState::offHandGrip.
-	{
-		const int offHand = m_settings.leftHanded ? kHandRight : kHandLeft;
-		const vr::VRActionHandle_t grip = stickClick( m_actions.nextWeapon );
-		m_inputState.offHandGrip = digitalHeldOnHand( grip, offHand );
-		m_inputState.offHandGripPressed = digitalPressedOnHand( grip, offHand );
-	}
-	// Menu and Recenter take stickClick ALONE -- no pick().
-	//
-	// They live ON the stick clicks, so the only question is which stick, and
-	// stickClick() already answers it from the live bindings. Running them
-	// through pick() as well applied handedness a SECOND time: with
-	// left_handed = 1 and swap_thumbsticks = 1 the sticks sit in their original
-	// arrangement, stickClick correctly did nothing, and pick() then swapped the
-	// pair anyway -- so Menu answered the right stick's single click while the
-	// left stick's double click silently recentred.
-	//
-	// It is the same distinction the handover records for jump/reload: an action
-	// on a stick follows "which hand STEERS", not "which hand shoots". pick()
-	// answers the wrong question for anything living on a thumbstick.
-	m_inputState.menu = digitalPressed( stickClick( m_actions.menu ) );
-	m_inputState.recenter = digitalPressed( stickClick( m_actions.recenter ) );
-
-	// Unpaired: no mirrored counterpart is bound by default, so they read the
-	// same action either way.
-	m_inputState.prevWeapon = digitalPressed( stickClick( m_actions.prevWeapon ) );
-
-	// Grenade is deliberately NOT mirrored by handedness, and that is a
-	// CONSTRAINT rather than a preference.
-	//
-	// pick() swaps two action HANDLES, so a mirrored pair only works when its
-	// members sit on the same kind of input on opposite hands -- Attack on the
-	// right trigger against Attack2 on the left. Pairing Grenade with Attack2
-	// would therefore break the moment the two are bound to different input
-	// TYPES on different controllers, which they are: bumpers on a Cosmos,
-	// trackpads on an Index, a stick gesture on wands. Left-handed mode would
-	// then read alt-fire off a trackpad and grenades off a trigger.
-	//
-	// So grenade is bound SYMMETRICALLY -- both bumpers, both trackpads -- and
-	// either hand throws. Symmetry sidesteps the handedness question rather
-	// than answering it, and there is no "grenade hand" the way there is a
-	// weapon hand.
-	//
-	// HELD, not pressed: +grenade/-grenade is a command pair the engine holds
-	// in its own key state, and SiN's own bind is `bind "g" "+grenade"`. An
-	// impulse-style single frame is the mistake lesson 4 in the handover
-	// records -- held and pressed are different kinds of value.
-	m_inputState.grenade = digitalHeld( stickClick( m_actions.grenade ) );
+	// The raw trigger -- the menu pointer clicks with it. GameInput splits fire
+	// and alt fire itself, because the grip changes what the trigger means.
+	s.attack = s.weaponTrigger;
+	s.attack2 = s.weaponTrigger && s.weaponGrip;
+	s.jump = digitalHeldOnHand( m_actions.buttonA, W ) || digitalHeldOnHand( m_actions.buttonA, O );
+	s.reload = digitalHeldOnHand( m_actions.buttonB, W );
+	s.weaponMenu = digitalHeldOnHand( m_actions.buttonB, O );
+	s.use = s.offHandGrip;
+	s.nextWeapon = s.weaponGripPressed;   // a holster draw, when in a zone
+	s.moveClickPressed = digitalPressedOnHand( m_actions.stickClick, moveHand );
+	s.turnClickPressed = digitalPressedOnHand( m_actions.stickClick, turnHand );
+	s.recenter = s.moveClickPressed;
+	s.menu = s.turnClickPressed;          // GameInput wants a double click
 
 	m_inputState.valid = true;
 }
@@ -2079,6 +1865,8 @@ void OpenVRBackend::PollSafetyState()
 	const int cls = ActivityClass( level );
 	if ( cls != m_activityClass )
 	{
+		if ( cls == 0 && ( m_activityClass == 1 || m_activityClass == 2 ) )
+			++m_putOnCount;
 		Log( "openvr: headset %s -> %s", ActivityName( m_activity ), ActivityName( level ) );
 		Breadcrumb( "headset %s -> %s", ActivityName( m_activity ), ActivityName( level ) );
 		m_activityClass = cls;

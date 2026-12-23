@@ -1,8 +1,12 @@
-# DXVK patch — `IDirect3DVR9`
+# DXVK patch
 
-Everything SiN VR needs from DXVK is in this folder. Two new files, two one-line
-edits. Re-applying to a fresh DXVK checkout takes under a minute, which is why
-the patch is kept here rather than only inside the fork.
+Everything SiN VR changes in DXVK. **`sinvr-dxvk-3.1.patch` is the complete set**,
+32 files, against the DXVK `v3.1` tag: the VR interface below, the oversized
+window, OpenXR startup, and single-pass stereo (which also touches the
+`dxbc-spirv` submodule). Applied to a clean checkout it reproduces the source of
+the shipped `d3d9.dll` exactly.
+
+`d3d9_vr.h` and `d3d9_vr.cpp` are copies of the two main files in it, for reading.
 
 ## Why
 
@@ -17,22 +21,13 @@ them, so submission is zero-copy: no readback, no D3D9Ex shared surfaces.
 
 ## Apply
 
-1. Copy `d3d9_vr.h` and `d3d9_vr.cpp` into `src/d3d9/`.
+```
+git clone --recursive --branch v3.1 https://github.com/doitsujin/dxvk dxvk-sinvr
+cd dxvk-sinvr
+git apply ../dxvk-patch/sinvr-dxvk-3.1.patch
+```
 
-2. `src/d3d9/meson.build` — add to the `d3d9_src` list:
-
-   ```
-   d3d9_src = [
-     'd3d9_main.cpp',
-     'd3d9_vr.cpp',        <-- add
-     'd3d9_interface.cpp',
-   ```
-
-3. `src/d3d9/d3d9.def` — add after `Direct3DCreate9Ex @38`:
-
-   ```
-   Direct3DCreateVR9 @39
-   ```
+Then run `build_dxvk.bat` from the folder above.
 
 ## Provenance
 

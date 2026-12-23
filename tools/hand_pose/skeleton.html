@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SiN VR skeleton tool -- Blade's hand joints</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; display: flex; height: 100vh; font: 13px/1.35 system-ui, sans-serif;
+         background: #16181c; color: #d8dbe0; }
+  #side { width: 360px; flex: none; overflow-y: auto; padding: 10px 12px 40px;
+          border-right: 1px solid #2c3038; background: #1c1f24; }
+  #view { flex: 1; position: relative; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  h1 { font-size: 15px; margin: 2px 0 8px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #9aa3b2;
+       margin: 14px 0 6px; }
+  button { font: inherit; color: inherit; background: #2a2e36; border: 1px solid #3a404b;
+           border-radius: 4px; padding: 4px 8px; }
+  button:hover { background: #343944; }
+  button.primary { background: #2f5d9e; border-color: #3d70b8; }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .row { display: grid; grid-template-columns: 96px 1fr 62px; gap: 6px; align-items: center; margin: 3px 0; }
+  .row label { color: #aab2bf; }
+  .row input[type=range] { width: 100%; }
+  .row input[type=number] { width: 62px; font: inherit; color: inherit; background: #23262c;
+                            border: 1px solid #3a404b; border-radius: 3px; padding: 1px 3px; }
+  .joints { display: grid; grid-template-columns: 70px repeat(3, 1fr); gap: 3px; align-items: center; }
+  .joints span { color: #8b93a1; font-size: 12px; }
+  .joints button { padding: 3px 4px; font-size: 12px; }
+  .joints button.sel { background: #2f5d9e; border-color: #3d70b8; }
+  .joints button.moved { box-shadow: inset 0 -2px 0 #ffcf6e; }
+  .note { color: #8b93a1; font-size: 12px; margin: 4px 0; }
+  #status { position: absolute; left: 10px; bottom: 8px; color: #9aa3b2; font-size: 12px;
+            background: #16181cc0; padding: 3px 6px; border-radius: 4px; }
+  #status.warn { color: #ffb86b; }
+  #help { position: absolute; right: 10px; top: 8px; color: #7f8794; font-size: 12px; text-align: right; }
+  a { color: #7fb0ff; }
+</style>
+</head>
+<body>
+<div id="side">
+  <h1>Blade's hand joints</h1>
+  <div class="note">Move where each joint of Blade's RIGHT hand bends. The left hand gets the
+    mirror. Saves to <code>sinvr_skeleton.ini</code>; the game picks it up within half a second,
+    and the <a href="/">pose tool</a> uses it on its next load.</div>
+  <div class="bar">
+    <button class="primary" id="save">Save skeleton</button>
+    <button id="reload">Reload</button>
+    <button id="undo">Undo</button>
+    <button id="redo">Redo</button>
+  </div>
+
+  <h2>Joint</h2>
+  <div class="joints" id="joints"></div>
+  <div class="bar" style="margin-top:8px">
+    <button id="pickHand">Wrist (hand bone)</button>
+  </div>
+
+  <h2 id="selTitle">Move</h2>
+  <div id="moveRows"></div>
+  <div class="note">In the hand's own axes, game units (~2.5 cm): along = towards the fingertips,
+    back = towards the back of the hand, across = towards the thumb side or away from it.
+    Only this joint moves; the glove stays put and now bends about the new point.</div>
+  <div class="bar">
+    <button id="resetJoint">Reset this joint</button>
+    <button id="resetAll">Reset all</button>
+  </div>
+
+  <h2>Test bend</h2>
+  <div id="bendRows"></div>
+  <div class="note">Bends the fingers so you can see where the glove creases. Not saved.</div>
+
+  <h2>View</h2>
+  <div class="bar">
+    <label><input type="checkbox" id="weights" checked> show the joint's weights (red)</label>
+    <label><input type="checkbox" id="xray" checked> joints through the glove</label>
+    <label><input type="checkbox" id="origDots" checked> original joints (grey)</label>
+    <label><input type="checkbox" id="wire"> wireframe</label>
+    <label title="Blade's own weights: every finger vertex on one bone. Off: the reweighted copy the mod draws (blade_reweight.py)">
+      <input type="checkbox" id="origWeights"> original game weights</label>
+  </div>
+  <div class="bar">
+    <button id="vTop">Back of hand</button>
+    <button id="vPalm">Palm</button>
+    <button id="vSide">Thumb side</button>
+    <button id="vOther">Pinky side</button>
+  </div>
+  <div class="note" id="path"></div>
+</div>
+<div id="view">
+  <canvas id="gl"></canvas>
+  <div id="help">click a joint to pick it · left drag: orbit · right / shift drag: pan · wheel: zoom</div>
+  <div id="status">loading…</div>
+</div>
+
+<script>
+"use strict";
+// Rules: src/sinvr/render/skeleton_fix.h -- keep both the same.
+// Everything is drawn in the RIGHT HAND bone's original bind space:
+// x towards the fingers, y to the back of the hand, z across.
+const D2R = Math.PI / 180;
+function mul(a, b) {
+  const o = new Array(12);
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) o[r*4+c] = a[r*4]*b[c] + a[r*4+1]*b[4+c] + a[r*4+2]*b[8+c];
+    o[r*4+3] = a[r*4]*b[3] + a[r*4+1]*b[7] + a[r*4+2]*b[11] + a[r*4+3];
+  }
+  return o;
+}
+function inv(a) {
+  const o = new Array(12);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r*4+c] = a[c*4+r];
+  for (let r = 0; r < 3; r++) o[r*4+3] = -(o[r*4]*a[3] + o[r*4+1]*a[7] + o[r*4+2]*a[11]);
+  return o;
+}
+function from34(rows) { return [].concat(rows[0], rows[1], rows[2]); }
+function xform(m, x, y, z) {
+  return [m[0]*x + m[1]*y + m[2]*z + m[3], m[4]*x + m[5]*y + m[6]*z + m[7], m[8]*x + m[9]*y + m[10]*z + m[11]];
+}
+function rz(a) { const c = Math.cos(a), s = Math.sin(a); return [c,-s,0,0, s,c,0,0, 0,0,1,0]; }
+function fingerOf(name) { const m = /Finger([0-4])([12]?)$/.exec(name); return m ? [+m[1], m[2] ? +m[2] : 0] : null; }
+const FINGERS = ["thumb", "index", "middle", "ring", "pinky"];
+const SEGS = ["knuckle", "middle", "tip"];
+
+const S = { bones: null, orig: null, hand: -1, joints: [], sel: -1, moves: {}, saved: "{}",
+            undo: [], redo: [], meshes: [], curl: 45, thumb: 20 };
+
+// ---- WebGL ---------------------------------------------------------------------
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", { antialias: true });
+gl.getExtension("OES_element_index_uint");
+const VS = `attribute vec3 aPos; attribute vec3 aNrm; attribute vec2 aUv; attribute float aW;
+uniform mat4 uMvp; uniform float uPt; varying vec3 vN; varying vec2 vUv; varying float vW;
+void main() { gl_Position = uMvp * vec4(aPos, 1.0); gl_PointSize = uPt; vN = aNrm; vUv = aUv; vW = aW; }`;
+const FS = `precision mediump float; varying vec3 vN; varying vec2 vUv; varying float vW;
+uniform sampler2D uTex; uniform vec3 uLight; uniform vec4 uTint; uniform float uFlat; uniform float uShowW;
+void main() {
+  float l = 0.42 + 0.58 * abs(dot(normalize(vN), uLight));
+  vec3 c = texture2D(uTex, vUv).rgb;
+  c = mix(c, vec3(1.0, 0.15, 0.1), clamp(vW * uShowW, 0.0, 1.0) * 0.85);
+  gl_FragColor = vec4(mix(c * l, uTint.rgb, uFlat), 1.0);
+}`;
+function shader(t, s) { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o);
+  if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; }
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+const L = {};
+for (const n of ["aPos", "aNrm", "aUv", "aW"]) L[n] = gl.getAttribLocation(prog, n);
+for (const n of ["uMvp", "uPt", "uTex", "uLight", "uTint", "uFlat", "uShowW"]) L[n] = gl.getUniformLocation(prog, n);
+const white = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, white);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255,255,255,255]));
+function loadTexture(url) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([150,150,150,255]));
+  const img = new Image();
+  img.onload = () => {
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, img);
+    const pot = !(img.width & (img.width - 1)) && !(img.height & (img.height - 1));
+    if (pot) gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, pot ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, pot ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, pot ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+    draw();
+  };
+  img.src = url;
+  return t;
+}
+function buf(data, kind) { const b = gl.createBuffer(); gl.bindBuffer(kind || gl.ARRAY_BUFFER, b);
+  gl.bufferData(kind || gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; }
+
+// ---- camera (orbit, Source-style axes inside the hand's space) ----------------------
+const cam = { yaw: 90, pitch: 80, dist: 16, target: [3, 0, 0] };
+function basis() {
+  const y = cam.yaw * D2R, p = cam.pitch * D2R;
+  // "up" for the view is the hand's y (back of hand) rotated in: orbit about the hand's y.
+  const dir = [Math.cos(p) * Math.cos(y), Math.sin(p), Math.cos(p) * Math.sin(y)];
+  const eye = cam.target.map((t, k) => t + dir[k] * cam.dist);
+  const f = dir.map(v => -v);
+  const up0 = Math.abs(dir[1]) > 0.99 ? [-1, 0, 0] : [0, 1, 0];
+  let r = [f[1]*up0[2]-f[2]*up0[1], f[2]*up0[0]-f[0]*up0[2], f[0]*up0[1]-f[1]*up0[0]];
+  const rl = Math.hypot(...r) || 1; r = r.map(v => v / rl);
+  const u = [r[1]*f[2]-r[2]*f[1], r[2]*f[0]-r[0]*f[2], r[0]*f[1]-r[1]*f[0]];
+  return { eye, f, r, u };
+}
+function mvp() {
+  const w = canvas.width, h = canvas.height;
+  const { eye, f, r, u } = basis();
+  const d = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const V = [r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0, -d(r,eye),-d(u,eye),d(f,eye),1];
+  const fy = 1 / Math.tan(20 * D2R), near = 0.3, far = 500, nf = 1 / (near - far);
+  const P = [fy/(w/h),0,0,0, 0,fy,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++)
+    o[c*4+rr] = P[rr]*V[c*4] + P[4+rr]*V[c*4+1] + P[8+rr]*V[c*4+2] + P[12+rr]*V[c*4+3];
+  return o;
+}
+
+// ---- the moved skeleton (skeleton_fix.h) -----------------------------------------
+function movedBind() {   // every bone's bind, with the moves applied (right hand only shown)
+  const H = S.orig[S.hand];
+  return S.orig.map((m, i) => {
+    const d = S.moves[S.bones[i].name];
+    if (!d) return m;
+    const o = m.slice();
+    o[3] += H[0]*d[0] + H[1]*d[1] + H[2]*d[2];
+    o[7] += H[4]*d[0] + H[5]*d[1] + H[6]*d[2];
+    o[11] += H[8]*d[0] + H[9]*d[1] + H[10]*d[2];
+    return o;
+  });
+}
+// Bone matrices in the hand's original space, with the test bend.
+function posed(bind) {
+  const B = S.bones, toHand = inv(S.orig[S.hand]), W = {};
+  for (let i = 0; i < B.length; i++) {
+    if (!/Bip01_R_(Hand|Finger|Forearm)/.test(B[i].name)) continue;
+    const fj = fingerOf(B[i].name), p = B[i].parent;
+    if (fj && W[p]) {
+      const local = mul(inv(bind[p]), bind[i]);
+      const deg = fj[0] === 0 ? (fj[1] === 0 ? 0 : S.thumb) : S.curl;
+      const s = fj[0] === 0 ? 1 : -1;
+      W[i] = mul(W[p], mul(local, rz(s * deg * D2R)));
+    } else {
+      W[i] = mul(toHand, bind[i]);
+    }
+  }
+  return W;
+}
+function skin() {
+  const bind = movedBind(), W = posed(bind);
+  const sk = {};
+  for (const k in W) sk[k] = mul(W[k], inv(bind[k]));
+  for (const m of S.meshes) {
+    const { pos, nrm, bone, weight } = m.mat;
+    for (let v = 0; v < m.n; v++) {
+      let x = 0, y = 0, z = 0, nx = 0, ny = 0, nz = 0, ok = true, sw = 0;
+      for (let k = 0; k < 3; k++) {
+        const w = weight[v*3+k]; if (w <= 0) continue;
+        const b = bone[v*3+k], M = sk[b];
+        if (!M) { ok = false; break; }
+        const p = xform(M, pos[v*3], pos[v*3+1], pos[v*3+2]);
+        x += w*p[0]; y += w*p[1]; z += w*p[2];
+        nx += w*(M[0]*nrm[v*3] + M[1]*nrm[v*3+1] + M[2]*nrm[v*3+2]);
+        ny += w*(M[4]*nrm[v*3] + M[5]*nrm[v*3+1] + M[6]*nrm[v*3+2]);
+        nz += w*(M[8]*nrm[v*3] + M[9]*nrm[v*3+1] + M[10]*nrm[v*3+2]);
+        if (b === S.sel) sw += w;
+      }
+      if (!ok) x = y = z = NaN;
+      m.p[v*3] = x; m.p[v*3+1] = y; m.p[v*3+2] = z;
+      m.nn[v*3] = nx; m.nn[v*3+1] = ny; m.nn[v*3+2] = nz;
+      m.w[v] = sw;
+    }
+    for (const [b, d] of [[m.pb, m.p], [m.nb, m.nn], [m.wb, m.w]]) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.DYNAMIC_DRAW);
+    }
+  }
+  S.W = W;
+  S.Worig = posed(S.orig);
+}
+
+// ---- draw ------------------------------------------------------------------------
+const lineBuf = gl.createBuffer();
+function attrib(name, b, n) { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.vertexAttribPointer(L[name], n, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(L[name]); }
+function flat(rgb) {
+  gl.disableVertexAttribArray(L.aNrm); gl.vertexAttrib3f(L.aNrm, 0, 0, 1);
+  gl.disableVertexAttribArray(L.aUv); gl.vertexAttrib2f(L.aUv, 0, 0);
+  gl.disableVertexAttribArray(L.aW); gl.vertexAttrib1f(L.aW, 0);
+  gl.bindTexture(gl.TEXTURE_2D, white);
+  gl.uniform4fv(L.uTint, new Float32Array([...rgb, 1])); gl.uniform1f(L.uFlat, 1);
+}
+function shapes(pts, mode, rgb, size) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.STREAM_DRAW);
+  gl.vertexAttribPointer(L.aPos, 3, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(L.aPos);
+  flat(rgb); gl.uniform1f(L.uPt, size || 1);
+  gl.drawArrays(mode, 0, pts.length / 3);
+}
+function draw() {
+  const w = canvas.clientWidth * devicePixelRatio, h = canvas.clientHeight * devicePixelRatio;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0.11, 0.12, 0.14, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!S.W) return;
+  gl.useProgram(prog); gl.enable(gl.DEPTH_TEST);
+  gl.uniformMatrix4fv(L.uMvp, false, new Float32Array(mvp()));
+  const { f } = basis();
+  gl.uniform3fv(L.uLight, new Float32Array(f.map(v => -v)));
+  gl.uniform1i(L.uTex, 0); gl.uniform1f(L.uPt, 1);
+  gl.uniform1f(L.uShowW, document.getElementById("weights").checked ? 1 : 0);
+  const wire = document.getElementById("wire").checked;
+  for (const m of S.meshes) {
+    attrib("aPos", m.pb, 3); attrib("aNrm", m.nb, 3); attrib("aUv", m.ub, 2); attrib("aW", m.wb, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ib);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, m.tex);
+    gl.uniform4fv(L.uTint, new Float32Array([0, 0, 0, 0])); gl.uniform1f(L.uFlat, 0);
+    gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0);
+    if (wire) {
+      gl.uniform4fv(L.uTint, new Float32Array([0.9, 0.9, 0.4, 1])); gl.uniform1f(L.uFlat, 1);
+      for (let t = 0; t < m.count; t += 3) gl.drawElements(gl.LINE_LOOP, 3, gl.UNSIGNED_INT, t * 4);
+    }
+  }
+  if (document.getElementById("xray").checked) gl.disable(gl.DEPTH_TEST);
+  const B = S.bones, pos = W => k => [W[k][3], W[k][7], W[k][11]];
+  const P = pos(S.W), PO = pos(S.Worig);
+  const lines = [];
+  for (const k in S.W) { const p = B[k].parent; if (S.W[p]) lines.push(...P(p), ...P(k)); }
+  shapes(lines, gl.LINES, [0.55, 0.8, 1.0]);
+  if (document.getElementById("origDots").checked) {
+    const o = []; for (const j of S.joints) if (S.moves[B[j].name]) o.push(...PO(j));
+    if (o.length) shapes(o, gl.POINTS, [0.6, 0.6, 0.6], 7 * devicePixelRatio);
+  }
+  const pts = []; for (const j of S.joints) if (j !== S.sel) pts.push(...P(j));
+  shapes(pts, gl.POINTS, [0.3, 0.85, 1.0], 9 * devicePixelRatio);
+  if (S.sel >= 0) shapes(P(S.sel), gl.POINTS, [1.0, 0.85, 0.2], 14 * devicePixelRatio);
+  gl.enable(gl.DEPTH_TEST);
+}
+function refresh() { skin(); draw(); syncUi(); }
+
+// ---- UI ----------------------------------------------------------------------------
+function status(s, warn) { const e = document.getElementById("status"); e.textContent = s; e.className = warn ? "warn" : ""; }
+function label(j) {
+  const n = S.bones[j].name;
+  if (j === S.hand) return "wrist (hand bone)";
+  const fj = fingerOf(n); return fj ? `${FINGERS[fj[0]]} ${SEGS[fj[1]]}` : n;
+}
+function pushUndo() { S.undo.push(JSON.stringify(S.moves)); if (S.undo.length > 300) S.undo.shift(); S.redo = []; }
+function select(j) { S.sel = j; refresh(); }
+function slider(parent, name, get, set, min, max, step) {
+  const row = document.createElement("div"); row.className = "row";
+  row.innerHTML = `<label>${name}</label><input type="range"><input type="number">`;
+  const [, rng, num] = row.children;
+  rng.min = min; rng.max = max; rng.step = step; num.step = step;
+  let started = false;
+  rng.oninput = () => { if (!started && set.undoable) { pushUndo(); started = true; } set(+rng.value); refresh(); };
+  rng.onchange = () => { started = false; };
+  num.onchange = () => { if (isFinite(+num.value)) { if (set.undoable) pushUndo(); set(+num.value); refresh(); } };
+  row.sync = () => { const v = get(); rng.value = v; num.value = (+v).toFixed(2); };
+  parent.appendChild(row); row.sync();
+  return row;
+}
+const AX = ["along (x)", "back (y)", "across (z)"];
+let moveRows = [], bendRows = [];
+function buildUi() {
+  const jt = document.getElementById("joints"); jt.innerHTML = "";
+  FINGERS.forEach((fn, f) => {
+    const s = document.createElement("span"); s.textContent = fn; jt.appendChild(s);
+    SEGS.forEach((sg, g) => {
+      const j = S.joints.find(i => { const fj = fingerOf(S.bones[i].name); return fj && fj[0] === f && fj[1] === g; });
+      const b = document.createElement("button"); b.textContent = sg; b.dataset.j = j;
+      b.disabled = j === undefined; b.onclick = () => select(j);
+      jt.appendChild(b);
+    });
+  });
+  const mr = document.getElementById("moveRows"); mr.innerHTML = "";
+  moveRows = AX.map((n, k) => {
+    const set = v => { if (S.sel < 0) return; const nm = S.bones[S.sel].name;
+      const d = (S.moves[nm] || [0, 0, 0]).slice(); d[k] = v; S.moves[nm] = d; };
+    set.undoable = true;
+    return slider(mr, n, () => S.sel >= 0 ? (S.moves[S.bones[S.sel].name] || [0, 0, 0])[k] : 0, set, -3, 3, 0.02);
+  });
+  const br = document.getElementById("bendRows"); br.innerHTML = "";
+  bendRows = [slider(br, "finger curl", () => S.curl, v => { S.curl = v; }, -20, 110, 1),
+              slider(br, "thumb curl", () => S.thumb, v => { S.thumb = v; }, -20, 90, 1)];
+}
+function syncUi() {
+  for (const r of [...moveRows, ...bendRows]) r.sync();
+  document.getElementById("selTitle").textContent = S.sel >= 0 ? "Move: " + label(S.sel) : "Move";
+  for (const b of document.querySelectorAll(".joints button")) {
+    const j = +b.dataset.j;
+    b.classList.toggle("sel", j === S.sel);
+    const d = S.moves[S.bones[j] ? S.bones[j].name : ""];
+    b.classList.toggle("moved", !!d && d.some(x => Math.abs(x) > 1e-6));
+  }
+  document.getElementById("pickHand").classList.toggle("primary", S.sel === S.hand);
+}
+
+// ---- input --------------------------------------------------------------------------
+let drag = null;
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, pan: e.button === 2 || e.shiftKey }; });
+window.addEventListener("mouseup", e => {
+  if (drag && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4 && !drag.pan) pick(e);
+  drag = null;
+});
+window.addEventListener("mousemove", e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) { const { r, u } = basis(), s = cam.dist * 0.0018;
+    for (let k = 0; k < 3; k++) cam.target[k] += (-r[k] * dx + u[k] * dy) * s; }
+  else { cam.yaw += dx * 0.4; cam.pitch = Math.max(-89, Math.min(89, cam.pitch + dy * 0.4)); }
+  draw();
+});
+canvas.addEventListener("wheel", e => { e.preventDefault(); cam.dist = Math.max(3, Math.min(120, cam.dist * Math.exp(e.deltaY * 0.001))); draw(); }, { passive: false });
+function pick(e) {
+  const M = mvp(), rect = canvas.getBoundingClientRect();
+  let best = -1, bd = 18;
+  for (const j of S.joints) {
+    const p = [S.W[j][3], S.W[j][7], S.W[j][11]];
+    const x = M[0]*p[0] + M[4]*p[1] + M[8]*p[2] + M[12], y = M[1]*p[0] + M[5]*p[1] + M[9]*p[2] + M[13];
+    const w = M[3]*p[0] + M[7]*p[1] + M[11]*p[2] + M[15];
+    if (w <= 0) continue;
+    const sx = (x / w * 0.5 + 0.5) * rect.width, sy = (1 - (y / w * 0.5 + 0.5)) * rect.height;
+    const d = Math.hypot(sx - (e.clientX - rect.left), sy - (e.clientY - rect.top));
+    if (d < bd) { bd = d; best = j; }
+  }
+  if (best >= 0) select(best);
+}
+window.addEventListener("resize", draw);
+const view = (yaw, pitch) => () => { cam.yaw = yaw; cam.pitch = pitch; cam.target = [3, 0, 0]; draw(); };
+document.getElementById("vTop").onclick = view(90, 80);
+document.getElementById("vPalm").onclick = view(90, -80);
+document.getElementById("vSide").onclick = view(90, 5);
+document.getElementById("vOther").onclick = view(-90, 5);
+for (const id of ["weights", "xray", "origDots", "wire"]) document.getElementById(id).onchange = draw;
+document.getElementById("pickHand").onclick = () => select(S.hand);
+document.getElementById("resetJoint").onclick = () => { if (S.sel < 0) return; pushUndo(); delete S.moves[S.bones[S.sel].name]; refresh(); };
+document.getElementById("resetAll").onclick = () => { pushUndo(); S.moves = {}; refresh(); };
+document.getElementById("undo").onclick = () => { if (!S.undo.length) return; S.redo.push(JSON.stringify(S.moves)); S.moves = JSON.parse(S.undo.pop()); refresh(); };
+document.getElementById("redo").onclick = () => { if (!S.redo.length) return; S.undo.push(JSON.stringify(S.moves)); S.moves = JSON.parse(S.redo.pop()); refresh(); };
+async function save() {
+  const r = await fetch("/api/skeleton", { method: "POST", headers: { "Content-Type": "application/json" },
+                                           body: JSON.stringify({ moves: S.moves }) });
+  const j = await r.json();
+  if (!r.ok || j.error) return status("save failed: " + (j.error || r.statusText), true);
+  S.saved = JSON.stringify(S.moves);
+  status("saved to " + j.path + " -- the game picks it up within half a second");
+}
+async function loadMoves() {
+  const j = await (await fetch("/api/skeleton")).json();
+  S.moves = j.moves || {}; S.saved = JSON.stringify(S.moves); S.undo = []; S.redo = [];
+  document.getElementById("path").textContent = "file: " + j.path;
+}
+document.getElementById("save").onclick = save;
+document.getElementById("reload").onclick = async () => { await loadMoves(); refresh(); status("reloaded"); };
+window.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save(); }
+  if ((e.ctrlKey || e.metaKey) && e.key === "z") { e.preventDefault(); document.getElementById("undo").click(); }
+  if ((e.ctrlKey || e.metaKey) && e.key === "y") { e.preventDefault(); document.getElementById("redo").click(); }
+});
+window.addEventListener("beforeunload", e => { if (JSON.stringify(S.moves) !== S.saved) { e.preventDefault(); e.returnValue = ""; } });
+
+async function loadMeshes(name) {
+  const blade = await (await fetch("/api/model?name=" + name)).json();
+  if (blade.error) throw new Error(blade.error);
+  S.meshes = blade.materials.map(mt => {
+    const n = mt.pos.length / 3;
+    return { mat: mt, n, count: mt.tris.length, tex: loadTexture(`/api/texture?name=${name}&i=${mt.texture}`),
+             p: new Float32Array(n * 3), nn: new Float32Array(n * 3), w: new Float32Array(n),
+             pb: gl.createBuffer(), nb: gl.createBuffer(), wb: gl.createBuffer(),
+             ub: buf(new Float32Array(mt.uv)), ib: buf(new Uint32Array(mt.tris), gl.ELEMENT_ARRAY_BUFFER) };
+  });
+  return blade;
+}
+document.getElementById("origWeights").onchange = async e => {
+  await loadMeshes(e.target.checked ? "blade_orig" : "blade"); refresh();
+};
+(async () => {
+  try {
+    const blade = await loadMeshes("blade");
+    S.bones = blade.bones;
+    S.orig = blade.bones.map(b => from34(b.boneToModel));
+    S.hand = blade.bones.findIndex(b => /Bip01_R_Hand$/.test(b.name));
+    S.joints = blade.bones.map((b, i) => i).filter(i =>
+      i === S.hand || (/Bip01_R_/.test(blade.bones[i].name) && fingerOf(blade.bones[i].name)));
+    await loadMoves();
+    S.sel = S.joints.find(i => { const fj = fingerOf(S.bones[i].name); return fj && fj[0] === 1 && fj[1] === 0; });
+    buildUi();
+    refresh();
+    status("pick a joint (click it, or the buttons), then move it");
+  } catch (e) { status("failed: " + e.message, true); console.error(e); }
+})();
+</script>
+</body>
+</html>

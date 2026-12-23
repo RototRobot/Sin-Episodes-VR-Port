@@ -87,6 +87,7 @@ enum
 	kGetScreenSize          = 5,   // cdll_int.h:163
 	kClientCmd              = 7,   // cdll_int.h:168
 	kGetLocalPlayer         = 12,  // cdll_int.h:183
+	kLoadModel              = 13,  // cdll_int.h:186  (body proof; checked by name)
 	kTime                   = 14,  // cdll_int.h:189
 	kGetViewAngles          = 19,  // cdll_int.h:203  VERIFIED
 	kSetViewAngles          = 20,  // cdll_int.h:205  VERIFIED
@@ -289,6 +290,12 @@ public:
 	int GetLocalPlayer() const
 	{
 		return VCall<engine_slot::kGetLocalPlayer, int>( m_iface );
+	}
+	// Loads a model client-side whether or not the map precached it -- the
+	// route the game's own client-side effects use. Returns a model_t*.
+	const void* LoadModel( const char* name, bool prop = false ) const
+	{
+		return VCall<engine_slot::kLoadModel, const void*, const char*, bool>( m_iface, name, prop );
 	}
 	float Time() const
 	{

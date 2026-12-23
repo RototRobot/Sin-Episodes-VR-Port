@@ -1,0 +1,2722 @@
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index 96ae240..e6c0da5 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -21,6 +21,18 @@ EXPORTS
+   Direct3DCreate9 @37
+   Direct3DCreate9Ex @38
+ 
++  ; SiN VR: hands the Vulkan handles behind a D3D9 surface to the VR
++  ; runtime. Resolved by sinvr.dll via GetProcAddress; not part of the
++  ; real d3d9 ABI.
++  Direct3DCreateVR9 @39
++
++  ; SiN VR: version of the single-pass stereo methods appended to
++  ; IDirect3DVR9. sinvr.dll calls them only if this export exists.
++  SinVRStereoVersion @40
++
++  ; SiN VR: version of the OpenXR methods appended after those.
++  SinVROpenXRVersion @41
++
+   DXVK_RegisterAnnotation @28257 NONAME
+   DXVK_UnRegisterAnnotation @28258 NONAME
+ 
+diff --git a/src/d3d9/d3d9_adapter.cpp b/src/d3d9/d3d9_adapter.cpp
+index 32a33c4..e102730 100644
+--- a/src/d3d9/d3d9_adapter.cpp
++++ b/src/d3d9/d3d9_adapter.cpp
+@@ -9,11 +9,72 @@
+ #include "../util/util_luid.h"
+ #include "../util/util_ratio.h"
+ #include "../util/util_string.h"
++#include "../util/util_env.h"
+ 
+ #include <cfloat>
+ 
+ namespace dxvk {
+ 
++  // ---- SiN VR: display-mode override ------------------------------------
++  //
++  // WHY THIS EXISTS. Source's engine.dll refuses a windowed backbuffer larger
++  // than the display -- "Failed to set video mode - resetting to defaults" --
++  // which caps VR render resolution at the desktop size. The refusal is in
++  // engine.dll, but engine.dll could be reaching that conclusion two ways:
++  // through D3D9 (shaderapidx9.dll is the only module that imports d3d9.dll),
++  // or through its own Win32 imports (GetSystemMetrics / GetDeviceCaps, both
++  // of which it imports).
++  //
++  // PROVED BY EXPERIMENT, 2026-08-28. With this override on, the engine
++  // accepted a 2560x2500 window on a 3840x2160 desktop and rendered it -- the
++  // mod reported "eye surfaces 2560x2500". With it off, on the same build and
++  // the same arguments, DXVK enumerated the adapter and no device was ever
++  // created. engine.dll asks D3D9 how big the display is, and D3D9 is us.
++  //
++  // BOTH entry points are overridden on purpose. Overriding only the current
++  // mode would leave EnumAdapterModes still telling the engine the window is
++  // impossible -- and during the experiment it would have made a refusal
++  // indistinguishable from "we faked the call the engine does not use".
++  //
++  // Set by sinvr_launcher.exe to the size THIS RUN asks for, and only when that
++  // exceeds the desktop -- so the reported mode is inflated as little as
++  // possible, and not at all in the ordinary case. Driven by
++  // vr_allow_oversize_window in sinvr.cfg, which is off by default.
++  //
++  // Windowed only in practice: this reports a mode the display cannot actually
++  // switch to, so it must never be used to pick a FULLSCREEN mode.
++  static bool GetFakeDisplayMode(uint32_t& width, uint32_t& height) {
++    static bool     s_parsed = false;
++    static bool     s_valid  = false;
++    static uint32_t s_width  = 0;
++    static uint32_t s_height = 0;
++
++    if (!s_parsed) {
++      s_parsed = true;
++      std::string v = env::getEnvVar("SINVR_DISPLAY_MODE_OVERRIDE");
++      if (!v.empty()) {
++        unsigned long w = 0, h = 0;
++        if (sscanf(v.c_str(), "%lux%lu", &w, &h) == 2 && w > 0 && h > 0) {
++          s_width  = uint32_t(w);
++          s_height = uint32_t(h);
++          s_valid  = true;
++          Logger::info(str::format(
++            "SiN VR: reporting a display mode of ", s_width, "x", s_height,
++            " so the engine accepts a window larger than the desktop"));
++        } else {
++          Logger::warn(str::format(
++            "SiN VR: SINVR_DISPLAY_MODE_OVERRIDE=\"", v,
++            "\" is not WxH -- ignored, the desktop cap still applies"));
++        }
++      }
++    }
++
++    width  = s_width;
++    height = s_height;
++    return s_valid;
++  }
++
++
+   const char* GetDriverDLL(DxvkGpuVendor vendor) {
+     switch (vendor) {
+       case DxvkGpuVendor::Nvidia: return "nvd3dum.dll";
+@@ -859,6 +920,14 @@ namespace dxvk {
+     }
+ 
+     *pMode = ConvertDisplayMode(mode);
++
++    // SiN VR -- see GetFakeDisplayMode at the top of this file.
++    uint32_t fakeW = 0, fakeH = 0;
++    if (GetFakeDisplayMode(fakeW, fakeH)) {
++      pMode->Width  = fakeW;
++      pMode->Height = fakeH;
++    }
++
+     return D3D_OK;
+   }
+ 
+@@ -953,6 +1022,25 @@ namespace dxvk {
+       FilterModesByFormat(Format, false);
+     }
+ 
++    // Added to the ENUMERATED list as well as the current-mode query. Both
++    // are needed: overriding one alone leaves the other telling the engine the
++    // window is impossible.
++    {
++      uint32_t fakeW = 0, fakeH = 0;
++      if (GetFakeDisplayMode(fakeW, fakeH) && !m_modes.empty()) {
++        D3DDISPLAYMODEEX mode = m_modes.back();
++        mode.Width  = fakeW;
++        mode.Height = fakeH;
++        mode.Format = static_cast<D3DFORMAT>(Format);
++        if (std::count(m_modes.begin(), m_modes.end(), mode) == 0) {
++          m_modes.push_back(mode);
++          Logger::info(str::format(
++            "SiN VR: added ", fakeW, "x", fakeH,
++            " to the enumerated mode list (", m_modes.size(), " modes)"));
++        }
++      }
++    }
++
+     // Sort display modes by width, height and refresh rate (descending), in that order.
+     // Some games rely on correct ordering, e.g. Prince of Persia (2008) expects the highest
+     // refresh rate to be listed first for a particular resolution.
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index ee81f24..1dd616a 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -26,6 +26,8 @@
+ 
+ #include <algorithm>
+ #include <cfloat>
++#include <cmath>
++#include <cstring>
+ #ifdef MSC_VER
+ #pragma fenv_access (on)
+ #endif
+@@ -116,6 +118,7 @@ namespace dxvk {
+     });
+ 
+     CreateConstantBuffers();
++    StereoInit();
+ 
+     m_availableMemory = DetermineInitialTextureMemory();
+ 
+@@ -2342,6 +2345,8 @@ namespace dxvk {
+         case D3DRS_SRCBLEND:
+         case D3DRS_SRCBLENDALPHA:
+           m_dirty.set(D3D9DeviceDirtyFlag::BlendState);
++          if (State == D3DRS_ALPHABLENDENABLE && m_d3d9Options.forceAlphaToCoverage)
++            UpdateAlphaToCoverangeAndAlphaTest();
+           break;
+ 
+         case D3DRS_COLORWRITEENABLE:
+@@ -5897,6 +5902,10 @@ namespace dxvk {
+     for (auto& cbv : m_constantBuffers)
+       cbv.ResetStreamCommand();
+ 
++    // SiN VR single-pass stereo: the CS thread copies this chunk's commands
++    if (unlikely(m_stereoRecording))
++      chunk->setRecorder(m_stereoRecorder.ptr());
++
+     m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
+   }
+ 
+@@ -6914,7 +6923,12 @@ namespace dxvk {
+       const bool isNVATOCEnabled  = m_state.renderStates[D3DRS_ADAPTIVETESS_Y] == uint32_t(D3D9Format::ATOC)
+                                       && m_state.renderStates[D3DRS_ALPHATESTENABLE] != 0;
+       const bool isAMD = m_adapter->GetVendorId() == uint32_t(DxvkGpuVendor::Amd);
+-      alphaToCoverageEnabled &= (isAMD && isAMDATOCEnabled) || (!isAMD && isNVATOCEnabled);
++      // SiN VR: forced for opaque alpha-tested draws. Blended ones are left
++      // alone -- coverage plus blending reads as a screen door.
++      const bool isForcedATOC = m_d3d9Options.forceAlphaToCoverage
++                                  && m_state.renderStates[D3DRS_ALPHATESTENABLE] != 0
++                                  && m_state.renderStates[D3DRS_ALPHABLENDENABLE] == 0;
++      alphaToCoverageEnabled &= isForcedATOC || (isAMD && isAMDATOCEnabled) || (!isAMD && isNVATOCEnabled);
+ 
+       // Check sample count of RT 0
+       const D3D9CommonTexture* rt0 = GetCommonTexture(m_state.renderTargets[0].ptr());
+@@ -7547,6 +7561,10 @@ namespace dxvk {
+       UpdatePushData();
+ 
+     ApplyPrimitiveType(PrimitiveType);
++
++    // SiN VR single-pass stereo: pick this draw's eye-1 correction
++    if (unlikely(m_stereoRecording))
++      StereoClassifyDraw();
+   }
+ 
+ 
+@@ -9310,4 +9328,691 @@ namespace dxvk {
+     return true;
+   }
+ 
++
++  ///////////////////////////////////////////////////////////////////////////
++  // SiN VR single-pass stereo
++  //
++  // The engine renders eye 0. Every command of that pass is copied on the CS
++  // thread as it executes (DxvkCsRecorder), then StereoReplay runs the copies
++  // again into the same backbuffer with each vertex position multiplied by a
++  // clip-space matrix that turns eye 0's view into eye 1's.
++  //
++  // The matrix is chosen per draw from the view-projection matrix in vertex
++  // shader c8..c11 (Source's cViewProj). Each distinct one gets a slot in a
++  // small uniform buffer; the matrices themselves are only worked out at replay
++  // time, once sinvr has described the frame. Draws into any other render
++  // target keep slot 0 (identity), so reflections, refraction, monitors and
++  // shadow maps are replayed exactly as eye 0 drew them -- which matters,
++  // because water samples those targets with eye 0's matrices.
++  ///////////////////////////////////////////////////////////////////////////
++
++  namespace {
++
++    struct StereoMat4 {
++      double m[4][4];
++    };
++
++    StereoMat4 StereoLoad(const float* f) {
++      StereoMat4 r;
++      for (uint32_t i = 0; i < 4; i++)
++        for (uint32_t j = 0; j < 4; j++)
++          r.m[i][j] = double(f[i * 4 + j]);
++      return r;
++    }
++
++    StereoMat4 StereoMul(const StereoMat4& a, const StereoMat4& b) {
++      StereoMat4 r;
++      for (uint32_t i = 0; i < 4; i++) {
++        for (uint32_t j = 0; j < 4; j++) {
++          r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j]
++                    + a.m[i][2] * b.m[2][j] + a.m[i][3] * b.m[3][j];
++        }
++      }
++      return r;
++    }
++
++    bool StereoInvert(const StereoMat4& in, StereoMat4& out) {
++      // Gauss-Jordan with partial pivoting
++      double a[4][8];
++
++      for (uint32_t i = 0; i < 4; i++) {
++        for (uint32_t j = 0; j < 4; j++) {
++          a[i][j] = in.m[i][j];
++          a[i][j + 4] = (i == j) ? 1.0 : 0.0;
++        }
++      }
++
++      for (uint32_t c = 0; c < 4; c++) {
++        uint32_t pivot = c;
++
++        for (uint32_t r = c + 1; r < 4; r++) {
++          if (std::abs(a[r][c]) > std::abs(a[pivot][c]))
++            pivot = r;
++        }
++
++        if (std::abs(a[pivot][c]) < 1e-12)
++          return false;
++
++        if (pivot != c) {
++          for (uint32_t j = 0; j < 8; j++)
++            std::swap(a[c][j], a[pivot][j]);
++        }
++
++        double inv = 1.0 / a[c][c];
++
++        for (uint32_t j = 0; j < 8; j++)
++          a[c][j] *= inv;
++
++        for (uint32_t r = 0; r < 4; r++) {
++          if (r == c)
++            continue;
++
++          double f = a[r][c];
++
++          if (f != 0.0) {
++            for (uint32_t j = 0; j < 8; j++)
++              a[r][j] -= f * a[c][j];
++          }
++        }
++      }
++
++      for (uint32_t i = 0; i < 4; i++)
++        for (uint32_t j = 0; j < 4; j++)
++          out.m[i][j] = a[i][j + 4];
++
++      return true;
++    }
++
++    enum class StereoViewKind : uint32_t {
++      Other = 0,
++      Main  = 1,
++      Sky   = 2,
++    };
++
++    /**
++     * \brief Works out the eye-1 correction for one view-projection matrix
++     *
++     * VP = P * V with P = eye 0's projection apart from near/far (sinvr
++     * forces the frustum on every perspective view of the pass) and V rigid.
++     * Near/far come from VP itself: P's third row is (0,0,A,B) and its fourth
++     * (0,0,-1,0), so VP row 2 = -A * row 3 + (0,0,0,B). The correction is
++     * P1' * D * inverse(P0'), with P' carrying this view's near/far and D the
++     * eye-0 to eye-1 view-space transform (the sky one for distant cameras).
++     */
++    // A perspective projection with no view in it: VIEW was identity, so the
++    // geometry is already in view space (Source's camera-space particles).
++    bool StereoIsBareProjection(const float* m) {
++      const float eps = 1e-6f;
++      auto zero = [eps] (float v) { return std::abs(v) <= eps; };
++
++      return zero(m[1]) && zero(m[3])            // row 0: (a, 0, c, 0)
++          && zero(m[4]) && zero(m[7])            // row 1: (0, b, d, 0)
++          && zero(m[8]) && zero(m[9])            // row 2: (0, 0, A, B)
++          && zero(m[12]) && zero(m[13]) && zero(m[15])
++          && std::abs(m[14] + 1.0f) <= 1e-5f;    // row 3: (0, 0, -1, 0)
++    }
++
++    // A perspective view (anything else is 2D or pre-transformed)
++    bool StereoIsPerspective(const float* m) {
++      return m[12] * m[12] + m[13] * m[13] + m[14] * m[14] > 0.25f;
++    }
++
++    // forceKind: -1 decide from the camera, 0 main, 1 sky
++    StereoViewKind StereoComputeDelta(
++      const D3D9_STEREO_FRAME_DESC& desc,
++      const float*                  vpRows,
++            float*                  out,
++            int                     forceKind,
++            float*                  camOut) {
++      StereoMat4 vp = StereoLoad(vpRows);
++
++      const double* r2 = vp.m[2];
++      const double* r3 = vp.m[3];
++
++      double n3 = r3[0] * r3[0] + r3[1] * r3[1] + r3[2] * r3[2];
++
++      if (!(n3 > 1e-12))
++        return StereoViewKind::Other;
++
++      double A = -(r2[0] * r3[0] + r2[1] * r3[1] + r2[2] * r3[2]) / n3;
++
++      double res = 0.0;
++      for (uint32_t i = 0; i < 3; i++)
++        res = std::max(res, std::abs(r2[i] + A * r3[i]));
++
++      if (res > 1e-3 * std::max(1.0, std::abs(A)) * std::sqrt(n3))
++        return StereoViewKind::Other;
++
++      double B = r2[3] + A * r3[3];
++
++      if (!(std::abs(B) > 1e-9))
++        return StereoViewKind::Other;
++
++      StereoMat4 p0 = StereoLoad(desc.Proj0);
++      StereoMat4 p1 = StereoLoad(desc.Proj1);
++
++      p0.m[2][0] = 0.0; p0.m[2][1] = 0.0; p0.m[2][2] = A; p0.m[2][3] = B;
++      p1.m[2][0] = 0.0; p1.m[2][1] = 0.0; p1.m[2][2] = A; p1.m[2][3] = B;
++
++      StereoMat4 p0Inv;
++
++      if (!StereoInvert(p0, p0Inv))
++        return StereoViewKind::Other;
++
++      // The view matrix has to come out rigid, or this is not eye 0's frustum
++      StereoMat4 v = StereoMul(p0Inv, vp);
++
++      double err = 0.0;
++
++      for (uint32_t i = 0; i < 3; i++) {
++        for (uint32_t j = 0; j < 3; j++) {
++          double d = v.m[i][0] * v.m[j][0] + v.m[i][1] * v.m[j][1] + v.m[i][2] * v.m[j][2];
++          err = std::max(err, std::abs(d - (i == j ? 1.0 : 0.0)));
++        }
++      }
++
++      err = std::max(err, std::abs(v.m[3][0]));
++      err = std::max(err, std::abs(v.m[3][1]));
++      err = std::max(err, std::abs(v.m[3][2]));
++      err = std::max(err, std::abs(v.m[3][3] - 1.0));
++
++      if (err > 2e-3)
++        return StereoViewKind::Other;
++
++      // Camera position: -R^T t
++      double cam[3];
++      for (uint32_t i = 0; i < 3; i++)
++        cam[i] = -(v.m[0][i] * v.m[0][3] + v.m[1][i] * v.m[1][3] + v.m[2][i] * v.m[2][3]);
++
++      double dx = cam[0] - double(desc.Origin0[0]);
++      double dy = cam[1] - double(desc.Origin0[1]);
++      double dz = cam[2] - double(desc.Origin0[2]);
++      double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
++
++      if (camOut) {
++        for (uint32_t i = 0; i < 3; i++)
++          camOut[i] = float(cam[i]);
++      }
++
++      bool main = dist <= double(std::max(desc.MainRadius, 0.01f));
++
++      // The 3D skybox looks exactly the way eye 0 does. A distant camera
++      // with any other rotation is eye 0's view space reached some other way
++      // (a model matrix folded into VIEW), and takes the main correction.
++      if (!main && (desc.Flags & D3D9_STEREO_FLAG_VIEW0)) {
++        double rotErr = 0.0;
++
++        for (uint32_t i = 0; i < 3; i++) {
++          for (uint32_t j = 0; j < 3; j++)
++            rotErr = std::max(rotErr, std::abs(v.m[i][j] - double(desc.View0[i * 4 + j])));
++        }
++
++        if (rotErr > 1e-3)
++          main = true;
++      }
++
++      if (forceKind >= 0)
++        main = forceKind == 0;
++
++      StereoMat4 d = StereoLoad(main ? desc.EyeDelta : desc.SkyDelta);
++      StereoMat4 delta = StereoMul(StereoMul(p1, d), p0Inv);
++
++      for (uint32_t i = 0; i < 4; i++)
++        for (uint32_t j = 0; j < 4; j++)
++          out[i * 4 + j] = float(delta.m[i][j]);
++
++      return main ? StereoViewKind::Main : StereoViewKind::Sky;
++    }
++
++    void StereoIdentity(float* out) {
++      for (uint32_t i = 0; i < 16; i++)
++        out[i] = (i % 5u) ? 0.0f : 1.0f;
++    }
++
++    bool StereoMatches(const float* a, const float* b) {
++      for (uint32_t i = 0; i < 16; i++) {
++        float scale = std::max(1.0f, std::max(std::abs(a[i]), std::abs(b[i])));
++
++        if (!(std::abs(a[i] - b[i]) <= 1e-5f * scale))
++          return false;
++      }
++
++      return true;
++    }
++
++  }
++
++
++  void D3D9DeviceEx::StereoInit() {
++    m_stereoRecorder = new DxvkCsRecorder(&m_csChunkPool);
++
++    DxvkBufferCreateInfo info;
++    info.size   = StereoSlotStride * StereoSlotCount;
++    info.usage  = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
++    info.access = VK_ACCESS_UNIFORM_READ_BIT;
++    info.stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
++    info.debugName = "SiN VR stereo";
++
++    m_stereoBuffer = m_dxvkDevice->createBuffer(info,
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++
++    // Every slot identity, so nothing can read garbage
++    auto* data = reinterpret_cast<char*>(m_stereoBuffer->mapPtr(0));
++
++    for (uint32_t i = 0; i < StereoSlotCount; i++) {
++      float identity[16];
++      StereoIdentity(identity);
++      std::memcpy(data + i * StereoSlotStride, identity, sizeof(identity));
++    }
++
++    // Bound once, for good: every converted vertex shader reads it.
++    EmitCs([
++      cSlice = DxvkBufferSlice(m_stereoBuffer)
++    ] (DxvkContext* ctx) mutable {
++      ctx->bindUniformBuffer(VK_SHADER_STAGE_VERTEX_BIT,
++        D3D9ShaderResourceMapping::CbvIndex::VSStereo, std::move(cSlice));
++      ctx->bindUniformBufferRange(VK_SHADER_STAGE_VERTEX_BIT,
++        D3D9ShaderResourceMapping::CbvIndex::VSStereo, 0u, 64u);
++    });
++  }
++
++
++  void D3D9DeviceEx::StereoMarkAllDirty() {
++    // Everything a draw depends on, re-sent at the next draw. Used where the
++    // CS-side state stops matching what this front end last sent: at the start
++    // of a recording (the replay must not inherit whatever came before it)
++    // and after a replay (which leaves the end state of the recorded pass).
++    m_dirty.set(
++      D3D9DeviceDirtyFlag::Framebuffer,
++      D3D9DeviceDirtyFlag::ClipPlanes,
++      D3D9DeviceDirtyFlag::DepthStencilState,
++      D3D9DeviceDirtyFlag::BlendState,
++      D3D9DeviceDirtyFlag::RasterizerState,
++      D3D9DeviceDirtyFlag::DepthBias,
++      D3D9DeviceDirtyFlag::AlphaTestState,
++      D3D9DeviceDirtyFlag::InputLayout,
++      D3D9DeviceDirtyFlag::ViewportScissor,
++      D3D9DeviceDirtyFlag::MultiSampleState,
++      D3D9DeviceDirtyFlag::VertexBuffers,
++      D3D9DeviceDirtyFlag::IndexBuffer,
++      D3D9DeviceDirtyFlag::Fog,
++      D3D9DeviceDirtyFlag::FFVertexData,
++      D3D9DeviceDirtyFlag::FFVertexBlend,
++      D3D9DeviceDirtyFlag::FFVertexShader,
++      D3D9DeviceDirtyFlag::FFPixelShader,
++      D3D9DeviceDirtyFlag::FFViewport,
++      D3D9DeviceDirtyFlag::FFPixelData,
++      D3D9DeviceDirtyFlag::SharedPixelShaderData,
++      D3D9DeviceDirtyFlag::DepthBounds,
++      D3D9DeviceDirtyFlag::PointScale,
++      D3D9DeviceDirtyFlag::PushDataShared,
++      D3D9DeviceDirtyFlag::PushDataVs,
++      D3D9DeviceDirtyFlag::PushDataFfvs,
++      D3D9DeviceDirtyFlag::PushDataFfps,
++      D3D9DeviceDirtyFlag::SpecializationEntries);
++
++    // 16 PS + 1 dmap + 4 VS texture/sampler slots
++    constexpr uint32_t AllSlots = (1u << 21u) - 1u;
++    m_textureSlotTracking.textureDirty      |= AllSlots;
++    m_textureSlotTracking.samplerStateDirty |= AllSlots;
++
++    m_consts[uint32_t(D3D9ShaderType::VertexShader)].dirty = true;
++    m_consts[uint32_t(D3D9ShaderType::PixelShader)].dirty = true;
++
++    // Forces ApplyPrimitiveType to send it again
++    m_iaState.primitiveType = D3DPRIMITIVETYPE(0);
++
++    // Shaders and these two states are sent at Set* time, not through
++    // dirty flags, so they have to be sent again explicitly.
++    if (UseProgrammableVS())
++      BindShader<D3D9ShaderType::VertexShader>(GetCommonShader(m_state.vertexShader));
++    else
++      BindFFUbershader<D3D9ShaderType::VertexShader>();
++
++    if (m_state.pixelShader != nullptr)
++      BindShader<D3D9ShaderType::PixelShader>(GetCommonShader(m_state.pixelShader));
++    else
++      BindFFUbershader<D3D9ShaderType::PixelShader>();
++
++    BindBlendFactor();
++    BindDepthStencilReference();
++  }
++
++
++  void D3D9DeviceEx::StereoClassifyDraw() {
++    uint32_t slot = 0u;
++
++    if (m_stereoTarget != nullptr && m_state.renderTargets[0].ptr() == m_stereoTarget) {
++      m_stereoStats.LastDraws += 1u;
++
++      std::array<float, 16> vp;
++      bool haveVp = true;
++      bool ff = false;
++
++      if (likely(UseProgrammableVS())) {
++        std::memcpy(vp.data(), &m_state.vsConsts->fConsts[8], sizeof(float) * 16u);
++      } else if (m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT)) {
++        // Screen-space vertices: nothing to correct
++        m_stereoStats.LastPreTransformed += 1u;
++        haveVp = false;
++      } else {
++        // The fixed-function shader applies the correction too. Its
++        // view-projection comes from the D3D transforms, which Matrix4 holds
++        // transposed: column c of the product is row c of D3D's matrix.
++        Matrix4 m = m_state.transforms[GetTransformIndex(D3DTS_PROJECTION)]
++                  * m_state.transforms[GetTransformIndex(D3DTS_VIEW)];
++
++        for (uint32_t r = 0; r < 4; r++) {
++          for (uint32_t c = 0; c < 4; c++)
++            vp[r * 4 + c] = m[c][r];
++        }
++
++        m_stereoStats.LastFixedFunc += 1u;
++        ff = true;
++      }
++
++      if (haveVp) {
++        const uint32_t anchor = StereoIsBareProjection(vp.data()) ? m_stereoAnchor : 0u;
++
++        if (m_stereoLastValid && vp == m_stereoLastVp && anchor == m_stereoLastAnchor) {
++          slot = m_stereoLastSlot;
++        } else {
++          auto entry = std::find_if(m_stereoViews.begin(), m_stereoViews.end(),
++            [&] (const StereoView& v) { return v.anchor == anchor && v.vp == vp; });
++
++          if (entry != m_stereoViews.end()) {
++            slot = uint32_t(entry - m_stereoViews.begin()) + 1u;
++          } else if (m_stereoViews.size() + 1u < StereoSlotCount) {
++            m_stereoViews.push_back({ vp, anchor, 0u, 0u });
++            slot = uint32_t(m_stereoViews.size());
++          } else {
++            m_stereoStats.Overflow += 1u;
++            slot = 0u;
++          }
++
++          m_stereoLastVp = vp;
++          m_stereoLastSlot = slot;
++          m_stereoLastAnchor = anchor;
++          m_stereoLastValid = true;
++        }
++
++        if (slot != 0u) {
++          auto& view = m_stereoViews[slot - 1u];
++          view.draws += 1u;
++          view.ffDraws += ff ? 1u : 0u;
++
++          // A perspective view with a real VIEW in it is what later bare
++          // projections were drawn inside.
++          if (view.anchor == 0u && StereoIsPerspective(vp.data()) && !StereoIsBareProjection(vp.data()))
++            m_stereoAnchor = slot;
++        }
++      }
++    } else {
++      m_stereoStats.LastMonoDraws += 1u;
++    }
++
++    if (slot != m_stereoSlot) {
++      m_stereoSlot = slot;
++
++      // Does nothing while the pass first runs; selects the slot in the replay.
++      EmitCs([
++        cOffset = VkDeviceSize(slot) * StereoSlotStride
++      ] (DxvkContext* ctx) {
++        if (ctx->isStereoReplay()) {
++          ctx->bindUniformBufferRange(VK_SHADER_STAGE_VERTEX_BIT,
++            D3D9ShaderResourceMapping::CbvIndex::VSStereo, cOffset, 64u);
++        }
++      });
++    }
++  }
++
++
++  HRESULT D3D9DeviceEx::StereoBeginRecord(IDirect3DSurface9* pStereoTarget) {
++    D3D9DeviceLock lock = LockDevice();
++
++    if (unlikely(m_stereoRecording || pStereoTarget == nullptr))
++      return D3DERR_INVALIDCALL;
++
++    m_stereoTarget = static_cast<D3D9Surface*>(pStereoTarget);
++
++    // Nothing before this point belongs to the recording
++    FlushCsChunk();
++
++    EmitCs([
++      cRecorder = m_stereoRecorder
++    ] (DxvkContext* ctx) {
++      cRecorder->begin();
++      ctx->beginStereoTracking();
++    });
++
++    // In its own chunk: a chunk is copied before any of it runs, so the
++    // command that starts the recorder must not share one with the pass.
++    FlushCsChunk();
++
++    m_stereoRecording = true;
++    m_stereoHavePass  = false;
++    m_stereoSlot      = 0u;
++    m_stereoLastValid = false;
++    m_stereoAnchor    = 0u;
++    m_stereoViews.clear();
++
++    m_stereoStats.Recorded     += 1u;
++    m_stereoStats.LastDraws     = 0u;
++    m_stereoStats.LastMonoDraws = 0u;
++    m_stereoStats.LastFixedFunc = 0u;
++    m_stereoStats.LastPreTransformed = 0u;
++
++    // The replay must start from a complete state, not from whatever the
++    // front end sent before the recording began.
++    StereoMarkAllDirty();
++    return D3D_OK;
++  }
++
++
++  HRESULT D3D9DeviceEx::StereoEndRecord() {
++    D3D9DeviceLock lock = LockDevice();
++
++    if (unlikely(!m_stereoRecording))
++      return D3DERR_INVALIDCALL;
++
++    // Last recorded chunk goes out while the flag still tags it
++    FlushCsChunk();
++    m_stereoRecording = false;
++    m_stereoHavePass  = true;
++
++    EmitCs([
++      cRecorder = m_stereoRecorder
++    ] (DxvkContext* ctx) {
++      cRecorder->end();
++    });
++
++    return D3D_OK;
++  }
++
++
++  HRESULT D3D9DeviceEx::StereoReplay(const D3D9_STEREO_FRAME_DESC* pDesc) {
++    D3D9DeviceLock lock = LockDevice();
++
++    if (unlikely(pDesc == nullptr || m_stereoRecording || !m_stereoHavePass))
++      return D3DERR_INVALIDCALL;
++
++    m_stereoHavePass = false;
++
++    // One matrix per slot; slot 0 stays identity
++    const uint32_t slotFloats = StereoSlotStride / sizeof(float);
++    const uint32_t slotCount  = uint32_t(m_stereoViews.size()) + 1u;
++
++    std::vector<float> data(slotCount * slotFloats, 0.0f);
++    StereoIdentity(&data[0]);
++
++    uint32_t mainCount = 0u, skyCount = 0u, otherCount = 0u, overrideCount = 0u, viewSpaceCount = 0u;
++    bool haveMain = false, haveOther = false;
++
++    const uint32_t overrides = std::min(pDesc->OverrideCount, D3D9_STEREO_MAX_OVERRIDES);
++
++    // Per view: 0 main, 1 sky, 2 override, 3 other. Anchors always come
++    // before the bare projections that refer to them.
++    std::vector<uint8_t> kinds(m_stereoViews.size(), 3u);
++    std::vector<std::array<float, 3>> cams(m_stereoViews.size(), { 0.0f, 0.0f, 0.0f });
++
++    for (uint32_t i = 0; i < m_stereoViews.size(); i++) {
++      const auto& view = m_stereoViews[i];
++      float* out = &data[(i + 1u) * slotFloats];
++
++      // sinvr's explicit corrections (its per-eye HUD windows) come first
++      bool overridden = false;
++
++      for (uint32_t j = 0; j < overrides && !overridden; j++) {
++        if (StereoMatches(view.vp.data(), pDesc->Overrides[j].Match)) {
++          std::memcpy(out, pDesc->Overrides[j].Delta, sizeof(float) * 16u);
++          overridden = true;
++        }
++      }
++
++      if (overridden) {
++        overrideCount += 1u;
++        kinds[i] = 2u;
++        continue;
++      }
++
++      // Geometry already in view space belongs to the view it was drawn
++      // inside: the skybox's particles to the skybox, everything else to
++      // eye 0's main view.
++      int force = -1;
++
++      if (StereoIsBareProjection(view.vp.data())) {
++        viewSpaceCount += 1u;
++        force = (view.anchor != 0u && kinds[view.anchor - 1u] == 1u) ? 1 : 0;
++      }
++
++      auto kind = StereoComputeDelta(*pDesc, view.vp.data(), out, force, cams[i].data());
++
++      switch (kind) {
++        case StereoViewKind::Main:
++          mainCount += 1u;
++          kinds[i] = 0u;
++
++          if (!haveMain) {
++            std::memcpy(m_stereoStats.SampleMain, view.vp.data(), sizeof(m_stereoStats.SampleMain));
++            haveMain = true;
++          }
++          break;
++
++        case StereoViewKind::Sky:
++          skyCount += 1u;
++          kinds[i] = 1u;
++          break;
++
++        case StereoViewKind::Other:
++          otherCount += 1u;
++          kinds[i] = 3u;
++          StereoIdentity(out);
++
++          if (!haveOther) {
++            std::memcpy(m_stereoStats.SampleOther, view.vp.data(), sizeof(m_stereoStats.SampleOther));
++            haveOther = true;
++          }
++          break;
++      }
++    }
++
++    m_stereoStats.LastViews = uint32_t(m_stereoViews.size());
++    m_stereoStats.LastMain  = mainCount;
++    m_stereoStats.LastSky   = skyCount;
++    m_stereoStats.LastOther = otherCount;
++    m_stereoStats.LastOverride = overrideCount;
++    m_stereoStats.LastViewSpace = viewSpaceCount;
++
++    // Every view of the pass, now and then, to the DXVK log
++    if ((m_stereoReplayCount++ % 900u) == 0u) {
++      static const char* names[] = { "main", "sky", "hud", "left alone" };
++
++      Logger::info(str::format("D3D9 stereo: replay ", m_stereoReplayCount, ": ", m_stereoViews.size(),
++        " views, ", m_stereoStats.LastDraws, " draws to the eye (", m_stereoStats.LastFixedFunc,
++        " fixed-function, ", m_stereoStats.LastPreTransformed, " pre-transformed), ",
++        m_stereoStats.LastMonoDraws, " to other targets"));
++
++      for (uint32_t i = 0; i < m_stereoViews.size(); i++) {
++        const auto& v = m_stereoViews[i];
++        const float* m = v.vp.data();
++
++        Logger::info(str::format("  view ", i + 1u, ": ", names[kinds[i]],
++          StereoIsBareProjection(m) ? " (view space)" : "",
++          " anchor ", v.anchor, " draws ", v.draws, " (", v.ffDraws, " ff)",
++          " cam ", cams[i][0], " ", cams[i][1], " ", cams[i][2],
++          " | ", m[0], " ", m[1], " ", m[2], " ", m[3],
++          " | ", m[4], " ", m[5], " ", m[6], " ", m[7],
++          " | ", m[8], " ", m[9], " ", m[10], " ", m[11],
++          " | ", m[12], " ", m[13], " ", m[14], " ", m[15]));
++      }
++    }
++
++    FlushCsChunk();
++
++    EmitCs([
++      cRecorder = m_stereoRecorder,
++      cBuffer   = m_stereoBuffer,
++      cData     = std::move(data),
++      cStats    = &m_stereoCsStats
++    ] (DxvkContext* ctx) {
++      cRecorder->end();
++
++      bool ok = !cRecorder->failed() && !cRecorder->empty();
++      uint32_t commands = cRecorder->commandCount();
++      auto chunks = cRecorder->take();
++
++      if (!ok) {
++        ctx->cancelStereoTracking();
++        cStats->failed += 1u;
++        return;
++      }
++
++      ctx->beginStereoReplay();
++
++      // Fresh storage: draws of the pass just recorded may still be reading
++      // the old one on the GPU.
++      auto storage = cBuffer->allocateStorage();
++      std::memcpy(storage->mapPtr(), cData.data(),
++        std::min<size_t>(cData.size() * sizeof(float), cBuffer->info().size));
++      ctx->invalidateBuffer(cBuffer, std::move(storage));
++
++      ctx->bindUniformBufferRange(VK_SHADER_STAGE_VERTEX_BIT,
++        D3D9ShaderResourceMapping::CbvIndex::VSStereo, 0u, 64u);
++
++      for (auto& chunk : chunks)
++        chunk->executeAll(ctx);
++
++      ctx->bindUniformBufferRange(VK_SHADER_STAGE_VERTEX_BIT,
++        D3D9ShaderResourceMapping::CbvIndex::VSStereo, 0u, 64u);
++
++      // Puts the stereo buffer back as well: its old storage is all identity.
++      ctx->endStereoReplay();
++
++      cStats->lastCommands = commands;
++      cStats->replayed += 1u;
++    });
++
++    FlushCsChunk();
++
++    // The CS side now holds the end state of the recorded pass
++    StereoMarkAllDirty();
++    return D3D_OK;
++  }
++
++
++  HRESULT D3D9DeviceEx::StereoGetStats(D3D9_STEREO_STATS* pStats) {
++    if (unlikely(pStats == nullptr))
++      return D3DERR_INVALIDCALL;
++
++    D3D9DeviceLock lock = LockDevice();
++
++    *pStats = m_stereoStats;
++    pStats->Replayed     = m_stereoCsStats.replayed.load();
++    pStats->Failed       = m_stereoCsStats.failed.load();
++    pStats->LastCommands = m_stereoCsStats.lastCommands.load();
++    return D3D_OK;
++  }
++
+ }
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 2b30efb..7f42760 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -22,6 +22,7 @@
+ 
+ #include "d3d9_interop.h"
+ #include "d3d9_on_12.h"
++#include "d3d9_stereo.h"
+ 
+ #include <cstdint>
+ #include <unordered_set>
+@@ -228,6 +229,7 @@ namespace dxvk {
+     friend class D3D9UserDefinedAnnotation;
+     friend class DxvkLegacyD3DDeviceBridge;
+     friend D3D9VkInteropDevice;
++    friend class D3D9VR;
+ 
+     using CbvIndex = D3D9ShaderResourceMapping::CbvIndex;
+   public:
+@@ -1060,6 +1062,17 @@ namespace dxvk {
+       return m_multithread.AcquireLock();
+     }
+ 
++    // For the VR submission path, which drives the device from the Present
++    // thread and therefore cannot rely on the game having asked for a
++    // multithreaded device. See D3D9Multithread::AcquireLockAlways.
++    D3D9DeviceLock LockDeviceExclusive() {
++      return m_multithread.AcquireLockAlways();
++    }
++
++    bool IsDeviceMultithreaded() const {
++      return m_multithread.IsProtected();
++    }
++
+     const D3D9Options* GetOptions() const {
+       return &m_d3d9Options;
+     }
+@@ -1093,10 +1106,21 @@ namespace dxvk {
+             VkImageLayout            OldLayout,
+             VkImageLayout            NewLayout);
+ 
++    // SiN VR single-pass stereo. See d3d9_stereo.h.
++    HRESULT StereoBeginRecord(IDirect3DSurface9* pStereoTarget);
++    HRESULT StereoEndRecord();
++    HRESULT StereoReplay(const D3D9_STEREO_FRAME_DESC* pDesc);
++    HRESULT StereoGetStats(D3D9_STEREO_STATS* pStats);
++
+     const D3D9ConstantLayout& GetVertexConstantLayout() { return m_consts[uint32_t(D3D9ShaderType::VertexShader)].layout; }
+     const D3D9ConstantLayout& GetPixelConstantLayout()  { return m_consts[uint32_t(D3D9ShaderType::PixelShader)].layout; }
+ 
+     void ResetState(D3DPRESENT_PARAMETERS* pPresentationParameters);
++
++    // SiN VR single-pass stereo
++    void StereoInit();
++    void StereoClassifyDraw();
++    void StereoMarkAllDirty();
+     HRESULT ResetSwapChain(D3DPRESENT_PARAMETERS* pPresentationParameters, D3DDISPLAYMODEEX* pFullscreenDisplayMode);
+ 
+     HRESULT InitialReset(D3DPRESENT_PARAMETERS* pPresentationParameters, D3DDISPLAYMODEEX* pFullscreenDisplayMode);
+@@ -1226,6 +1250,10 @@ namespace dxvk {
+ 
+     template<bool AllowFlush = true, typename Cmd>
+     void EmitCs(Cmd&& command) {
++      // SiN VR single-pass stereo copies every command of a recorded pass.
++      static_assert(std::is_copy_constructible_v<std::decay_t<Cmd>>,
++        "CS commands must be copyable for the stereo replay");
++
+       if (unlikely(m_csDataType != D3D9CmdType::None)) {
+         m_csData = nullptr;
+         m_csDataType = D3D9CmdType::None;
+@@ -1244,6 +1272,9 @@ namespace dxvk {
+ 
+     template<typename M, bool AllowFlush = true, typename Cmd>
+     DxvkCsDataBlock* EmitCsCmd(D3D9CmdType type, size_t count, Cmd&& command) {
++      static_assert(std::is_copy_constructible_v<std::decay_t<Cmd>> && std::is_copy_constructible_v<M>,
++        "CS commands must be copyable for the stereo replay");
++
+       m_csDataType = type;
+       m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
+ 
+@@ -1657,6 +1688,45 @@ namespace dxvk {
+     DxvkCsChunkPool                 m_csChunkPool;
+     DxvkCsThread                    m_csThread;
+     DxvkCsChunkRef                  m_csChunk;
++
++    // SiN VR single-pass stereo. Declared after the chunk pool so the
++    // recorder, which holds chunks from it, is destroyed first.
++    struct StereoCsStats {
++      std::atomic<uint32_t> replayed     = { 0u };
++      std::atomic<uint32_t> failed       = { 0u };
++      std::atomic<uint32_t> lastCommands = { 0u };
++    };
++
++    static constexpr uint32_t StereoSlotStride = 256u;  // bytes per matrix slot
++    static constexpr uint32_t StereoSlotCount  = 64u;   // slot 0 is identity
++
++    Rc<DxvkCsRecorder>              m_stereoRecorder;
++    Rc<DxvkBuffer>                  m_stereoBuffer;
++    const void*                     m_stereoTarget      = nullptr;  // compared, never dereferenced
++    bool                            m_stereoRecording   = false;
++    bool                            m_stereoHavePass    = false;
++    uint32_t                        m_stereoSlot        = 0u;       // slot a replay would have bound
++    bool                            m_stereoLastValid   = false;
++    uint32_t                        m_stereoLastSlot    = 0u;
++    uint32_t                        m_stereoLastAnchor  = 0u;
++    std::array<float, 16>           m_stereoLastVp      = { };
++
++    // One per distinct view-projection on the stereo target. A bare
++    // projection (VIEW = identity: geometry already in view space) is kept
++    // apart per anchor, the perspective view it was drawn inside, because
++    // it takes that view's correction.
++    struct StereoView {
++      std::array<float, 16> vp;
++      uint32_t anchor;       // slot of the enclosing view, 0 if none or not a bare projection
++      uint32_t draws;
++      uint32_t ffDraws;
++    };
++
++    std::vector<StereoView>         m_stereoViews;
++    uint32_t                        m_stereoAnchor      = 0u;
++    uint32_t                        m_stereoReplayCount = 0u;
++    D3D9_STEREO_STATS               m_stereoStats       = { };
++    StereoCsStats                   m_stereoCsStats;
+     uint64_t                        m_csSeqNum = 0ull;
+ 
+     D3D9CmdType                     m_csDataType = D3D9CmdType::None;
+diff --git a/src/d3d9/d3d9_fixed_function.cpp b/src/d3d9/d3d9_fixed_function.cpp
+index 920d1f1..80d16dc 100644
+--- a/src/d3d9/d3d9_fixed_function.cpp
++++ b/src/d3d9/d3d9_fixed_function.cpp
+@@ -24,7 +24,7 @@ namespace dxvk {
+ 
+ 
+   Rc<DxvkShader> D3D9FFShaderModuleSet::buildVs() {
+-    small_vector<DxvkBindingInfo, 3> bindings = {};
++    small_vector<DxvkBindingInfo, 4> bindings = {};
+ 
+     auto& fixedFunctionDataBinding = bindings.emplace_back();
+     fixedFunctionDataBinding.set             = CbvSet;
+@@ -50,6 +50,15 @@ namespace dxvk {
+     clipPlanesBinding.access          = VK_ACCESS_UNIFORM_READ_BIT;
+     clipPlanesBinding.flags.set(DxvkDescriptorFlag::UniformBuffer);
+ 
++    // SiN VR single-pass stereo: the per-eye clip-space correction
++    auto& stereoBinding = bindings.emplace_back();
++    stereoBinding.set             = CbvSet;
++    stereoBinding.binding         = D3D9ShaderResourceMapping::CbvIndex::VSStereo;
++    stereoBinding.resourceIndex   = D3D9ShaderResourceMapping::CbvIndex::VSStereo;
++    stereoBinding.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++    stereoBinding.access          = VK_ACCESS_UNIFORM_READ_BIT;
++    stereoBinding.flags.set(DxvkDescriptorFlag::UniformBuffer);
++
+     DxvkSpirvShaderCreateInfo info;
+     info.bindingCount = bindings.size();
+     info.bindings = bindings.data();
+diff --git a/src/d3d9/d3d9_multithread.h b/src/d3d9/d3d9_multithread.h
+index ad3473f..87a943d 100644
+--- a/src/d3d9/d3d9_multithread.h
++++ b/src/d3d9/d3d9_multithread.h
+@@ -67,6 +67,26 @@ namespace dxvk {
+       if (likely(!m_protected))
+         return D3D9DeviceLock();
+ 
++      return AcquireLockAlways();
++    }
++
++    /**
++     * \brief Acquires the lock regardless of D3DCREATE_MULTITHREADED
++     *
++     * AcquireLock above returns an **empty guard** when the device was not
++     * created with D3DCREATE_MULTITHREADED -- it locks nothing at all. That is
++     * correct for the D3D9 API contract, where a single-threaded app promises
++     * not to touch the device from two threads.
++     *
++     * The VR path breaks that promise. Direct3DCreateVR9's methods are called
++     * from the Present/submit path and flush, synchronize and transition images
++     * on a device the game is also driving, so they need real mutual exclusion
++     * whether or not the game asked for a multithreaded device.
++     *
++     * Uncontended this is one atomic compare-exchange, so a genuinely
++     * single-threaded game pays essentially nothing.
++     */
++    D3D9DeviceLock AcquireLockAlways() {
+       uint32_t expected = 0u;
+       uint32_t threadId = dxvk::this_thread::get_id();
+ 
+@@ -79,6 +99,13 @@ namespace dxvk {
+       return LockContested(threadId);
+     }
+ 
++    /**
++     * \brief Whether the game asked for a multithreaded device
++     *
++     * Diagnostic only: it decides whether AcquireLock does anything.
++     */
++    bool IsProtected() const { return m_protected != FALSE; }
++
+   private:
+ 
+     alignas(CACHE_LINE_SIZE)
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index 2b09b0a..bd79b0f 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -59,6 +59,7 @@ namespace dxvk {
+     this->memoryTrackTest               = config.getOption<bool>        ("d3d9.memoryTrackTest",               false);
+     this->forceSamplerTypeSpecConstants = config.getOption<bool>        ("d3d9.forceSamplerTypeSpecConstants", false);
+     this->forceSampleRateShading        = config.getOption<bool>        ("d3d9.forceSampleRateShading",        false);
++    this->forceAlphaToCoverage          = config.getOption<bool>        ("d3d9.forceAlphaToCoverage",          false);
+     this->forceAspectRatio              = config.getOption<std::string> ("d3d9.forceAspectRatio",              "");
+     this->forceRefreshRate              = config.getOption<int32_t>     ("d3d9.forceRefreshRate",              0u);
+     this->modeCountCompatibility        = config.getOption<bool>        ("d3d9.modeCountCompatibility",        false);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index e69a39a..96c3ebe 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -113,6 +113,11 @@ namespace dxvk {
+     /// Forces sample rate shading
+     bool forceSampleRateShading;
+ 
++    /// SiN VR: alpha-to-coverage for every opaque alpha-tested draw on a
++    /// multisampled target, without the game asking for it. Anti-aliases the
++    /// inside edges of grates and fences at normal shading cost.
++    bool forceAlphaToCoverage;
++
+     /// Allow D3DLOCK_DISCARD
+     bool allowDiscard;
+ 
+diff --git a/src/d3d9/d3d9_shader.cpp b/src/d3d9/d3d9_shader.cpp
+index e0f77eb..6f19dcf 100644
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -98,6 +98,7 @@ namespace dxvk {
+     dxbc_spv::ir::ShaderStage m_shaderStage = {};
+     dxbc_spv::ir::SsaDef      m_entryPoint = {};
+     dxbc_spv::ir::SsaDef      m_clipPlaneCbv = {};
++    dxbc_spv::ir::SsaDef      m_stereoCbv = {};
+     dxbc_spv::ir::SsaDef      m_textureStageCbv = {};
+ 
+     dxbc_spv::ir::SsaDef      m_mergedCbv = {};
+@@ -864,6 +865,28 @@ namespace dxvk {
+             resultOp.addOperand(m_builder.addBefore(ref, ir::Op::BufferLoad(clipCbvType.getSubType(0u),
+               descriptor, index, 16u).setFlags(ir::OpFlag::eInBounds)));
+           } break;
++
++          // SiN VR single-pass stereo: clip-space correction rows
++          case ir::LegacyClipPlaneLayout::eStereoRow0:
++          case ir::LegacyClipPlaneLayout::eStereoRow1:
++          case ir::LegacyClipPlaneLayout::eStereoRow2:
++          case ir::LegacyClipPlaneLayout::eStereoRow3: {
++            auto stereoCbvType = ir::Type(ir::ScalarType::eF32, 4u).addArrayDimension(4u);
++
++            if (!m_stereoCbv) {
++              m_stereoCbv = m_builder.add(ir::Op::DclCbv(stereoCbvType,
++                m_entryPoint, 0u, D3D9ShaderResourceMapping::CbvIndex::VSStereo, 1u)
++                .setFlags(ir::OpFlag::eInBounds));
++              m_builder.add(ir::Op::DebugName(m_stereoCbv, "stereo"));
++            }
++
++            auto descriptor = m_builder.addBefore(ref, ir::Op::DescriptorLoad(
++              ir::ScalarType::eCbv, m_stereoCbv, m_builder.makeConstant(0u)));
++            auto index = m_builder.makeConstant(i - uint32_t(ir::LegacyClipPlaneLayout::eStereoRow0));
++
++            resultOp.addOperand(m_builder.addBefore(ref, ir::Op::BufferLoad(stereoCbvType.getSubType(0u),
++              descriptor, index, 16u).setFlags(ir::OpFlag::eInBounds)));
++          } break;
+         }
+       }
+ 
+diff --git a/src/d3d9/d3d9_shader.h b/src/d3d9/d3d9_shader.h
+index 8428df1..718a87f 100644
+--- a/src/d3d9/d3d9_shader.h
++++ b/src/d3d9/d3d9_shader.h
+@@ -60,7 +60,11 @@ namespace dxvk {
+       PSShared                = 5u,
+       PSStaticConstants       = 6u,
+ 
+-      Count
++      Count,
++
++      // SiN VR single-pass stereo: per-eye clip-space correction for the
++      // vertex position. Kept out of Count: it is not a D3D9ConstantBuffer.
++      VSStereo                = 7u,
+     };
+ 
+     static constexpr uint32_t computeTextureBinding(D3D9ShaderType shaderType, uint32_t index) {
+diff --git b/src/d3d9/d3d9_stereo.h b/src/d3d9/d3d9_stereo.h
+new file mode 100644
+index 0000000..6c17fed
+--- /dev/null
++++ b/src/d3d9/d3d9_stereo.h
+@@ -0,0 +1,72 @@
++#pragma once
++
++// SiN VR single-pass stereo: plain-data structures shared by the D3D9 device
++// and IDirect3DVR9 (d3d9_vr.h). No Vulkan or DXVK types, so sinvr's mirror of
++// IDirect3DVR9 can copy them verbatim.
++//
++// How it works, in one paragraph: the engine renders eye 0 only. While it does,
++// DXVK copies every command of that pass. ReplayStereo then runs the copies a
++// second time, into the same backbuffer, with every vertex position multiplied
++// by a per-view clip-space matrix that turns eye 0's view into eye 1's. Each
++// distinct view-projection matrix the pass used (vertex shader c8..c11) gets its
++// own matrix, worked out at replay time from the frame description below.
++// Anything drawn into another render target (water reflection and refraction,
++// monitors, shadow maps) is replayed unchanged, exactly as eye 0 drew it.
++
++#include <cstdint>
++
++// All matrices are row-major and use column vectors (clip = M * v), the layout
++// of Source's VMatrix. Vertex shader registers c8..c11 hold the rows of the
++// view-projection matrix in this same layout.
++#define D3D9_STEREO_MAX_OVERRIDES 16u
++
++// D3D9_STEREO_FRAME_DESC::Flags
++#define D3D9_STEREO_FLAG_VIEW0 0x1u   // View0 holds eye 0's main view matrix
++
++// An explicit correction for one view-projection matrix, checked before the
++// perspective analysis. sinvr uses these for its per-eye HUD windows: a 2D
++// ortho has no camera to analyse, but sinvr knows both eyes' windows.
++struct D3D9_STEREO_OVERRIDE {
++  float    Match[16];      // view-projection matrix as it appears in c8..c11
++  float    Delta[16];      // clip-space correction to use for it
++};
++
++struct D3D9_STEREO_FRAME_DESC {
++  float    Proj0[16];      // eye 0 projection
++  float    Proj1[16];      // eye 1 projection (same near and far as Proj0)
++  float    EyeDelta[16];   // V1 * inverse(V0): eye-0 view space to eye-1 view space
++  float    SkyDelta[16];   // the same for cameras away from Origin0 (3D skybox)
++  float    Origin0[4];     // eye 0 camera position in world space (xyz)
++  float    MainRadius;     // views whose camera is within this of Origin0 use EyeDelta
++  uint32_t Flags;          // D3D9_STEREO_FLAG_*
++  uint32_t OverrideCount;  // entries used in Overrides
++  float    Reserved;
++  D3D9_STEREO_OVERRIDE Overrides[D3D9_STEREO_MAX_OVERRIDES];
++  float    View0[16];      // eye 0's main VIEW matrix (rotation used): a camera with
++                           // another rotation is never the 3D skybox
++};
++
++struct D3D9_STEREO_STATS {
++  // Running totals since the device was created
++  uint32_t Recorded;       // passes recorded
++  uint32_t Replayed;       // replays executed on the CS thread
++  uint32_t Failed;         // replays skipped: empty pass, or a command that could not be copied
++  uint32_t Overflow;       // views beyond the per-pass table (drawn unchanged)
++
++  // Most recent pass
++  uint32_t LastCommands;   // commands replayed
++  uint32_t LastDraws;      // draws into the stereo target
++  uint32_t LastMonoDraws;  // draws into other targets (replayed unchanged)
++  uint32_t LastViews;      // distinct view-projection matrices seen on the stereo target
++  uint32_t LastMain;       // ... corrected with EyeDelta
++  uint32_t LastSky;        // ... corrected with SkyDelta
++  uint32_t LastOther;      // ... left unchanged (not a perspective view from eye 0's frustum)
++  uint32_t LastFixedFunc;  // draws without a vertex shader (corrected like the rest)
++  uint32_t LastOverride;   // views corrected through an override
++  uint32_t LastViewSpace;  // views drawn in eye 0's view space (VIEW = identity)
++  uint32_t LastPreTransformed; // fixed-function draws of screen-space vertices (unchanged)
++  uint32_t Reserved;
++
++  float    SampleMain[16];  // first view classified as main, for diagnostics
++  float    SampleOther[16]; // first view left unchanged, for diagnostics
++};
+diff --git b/src/d3d9/d3d9_vr.cpp b/src/d3d9/d3d9_vr.cpp
+new file mode 100644
+index 0000000..d7a1f20
+--- /dev/null
++++ b/src/d3d9/d3d9_vr.cpp
+@@ -0,0 +1,453 @@
++#include "../dxvk/dxvk_include.h"
++
++#include "d3d9_vr.h"
++
++#include "d3d9_include.h"
++#include "d3d9_surface.h"
++#include "d3d9_device.h"
++
++namespace dxvk {
++
++  class D3D9VR final : public ComObjectClamp<IDirect3DVR9> {
++
++  public:
++
++    D3D9VR(IDirect3DDevice9* pDevice)
++      : m_device(static_cast<D3D9DeviceEx*>(pDevice)) {
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(
++            REFIID  riid,
++            void**  ppvObject) {
++      if (ppvObject == nullptr)
++        return E_POINTER;
++
++      *ppvObject = nullptr;
++
++      if (riid == __uuidof(IUnknown)
++       || riid == __uuidof(IDirect3DVR9)) {
++        *ppvObject = ref(this);
++        return S_OK;
++      }
++
++      Logger::warn("D3D9VR::QueryInterface: Unknown interface query");
++      return E_NOINTERFACE;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetVRDesc(
++            IDirect3DSurface9*    pSurface,
++            D3D9_TEXTURE_VR_DESC* pDesc) {
++      if (unlikely(pSurface == nullptr || pDesc == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      D3D9Surface* surface = static_cast<D3D9Surface*>(pSurface);
++      const auto* tex = surface->GetCommonTexture();
++
++      if (unlikely(tex == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      const auto& image = tex->GetImage();
++      if (unlikely(image == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      // Before the handle leaves DXVK. See PinImage.
++      if (image->canRelocate())
++        PinImage(image);
++
++      const auto* desc   = tex->Desc();
++      const auto& device = tex->Device()->GetDXVKDevice();
++
++      // OpenVR types VkImage as a uint64_t in its Vulkan texture data.
++      pDesc->Image            = uint64_t(image->handle());
++      pDesc->Device           = device->handle();
++      pDesc->PhysicalDevice   = device->adapter()->handle();
++      pDesc->Instance         = device->instance()->handle();
++      pDesc->Queue            = device->queues().graphics.queueHandle;
++      pDesc->QueueFamilyIndex = device->queues().graphics.queueFamily;
++
++      pDesc->Width            = desc->Width;
++      pDesc->Height           = desc->Height;
++      // 3.0.2 renamed this: D3D9_VK_FORMAT_MAPPING::FormatColor became ::Format
++      // (with ::FormatSrgb alongside it). L4D2VR's 2.6.1 fork still uses the old
++      // name. Submit the linear format -- OpenVR is told the colour space
++      // separately, via Texture_t::eColorSpace.
++      pDesc->Format           = tex->GetFormatMapping().Format;
++      pDesc->SampleCount      = uint32_t(image->info().sampleCount);
++
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE TransferSurface(
++            IDirect3DSurface9* pSurface,
++            BOOL               waitResourceIdle) {
++      if (unlikely(pSurface == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      D3D9DeviceLock lock = m_device->LockDeviceExclusive();
++
++      auto* tex = static_cast<D3D9Surface*>(pSurface)->GetCommonTexture();
++      if (unlikely(tex == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      const auto& image = tex->GetImage();
++      if (unlikely(image == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      VkImageSubresourceRange subresources = {
++        VK_IMAGE_ASPECT_COLOR_BIT,
++        0, image->info().mipLevels,
++        0, image->info().numLayers
++      };
++
++      m_device->TransformImage(
++        tex, &subresources,
++        image->info().layout,
++        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++
++      if (waitResourceIdle)
++        m_device->WaitForResource(*image, tex->GetMappingBufferSequenceNumber(0u), D3DLOCK_READONLY);
++
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE LockDevice() {
++      m_lock = m_device->LockDeviceExclusive();
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE UnlockDevice() {
++      m_lock = D3D9DeviceLock();
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE LockSubmissionQueue() {
++      // Drain DXVK's CPU command stream while no other D3D9 call can append to
++      // it, then take the queue's external-synchronization gate. After this
++      // returns the device lock may be released -- the game can record the next
++      // frame, but DXVK's submit thread cannot touch VkQueue until the eye
++      // textures have gone to the compositor.
++      D3D9DeviceLock lock = m_device->LockDeviceExclusive();
++      m_device->Flush();
++      m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++      m_device->GetDXVKDevice()->lockSubmission();
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE UnlockSubmissionQueue() {
++      m_device->GetDXVKDevice()->unlockSubmission();
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE WaitDeviceIdle() {
++      // Callable from the present path while the game's material thread is
++      // live. The D3D9 command chunk is device-owned mutable state, so flushing
++      // without the same lock the draw calls use can race them.
++      D3D9DeviceLock lock = m_device->LockDeviceExclusive();
++
++      m_device->Flush();
++      m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++      m_device->GetDXVKDevice()->waitForIdle();
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE BeginStereoRecord(
++            IDirect3DSurface9* pStereoTarget) {
++      return m_device->StereoBeginRecord(pStereoTarget);
++    }
++
++    HRESULT STDMETHODCALLTYPE EndStereoRecord() {
++      return m_device->StereoEndRecord();
++    }
++
++    HRESULT STDMETHODCALLTYPE ReplayStereo(
++      const D3D9_STEREO_FRAME_DESC* pDesc) {
++      return m_device->StereoReplay(pDesc);
++    }
++
++    HRESULT STDMETHODCALLTYPE GetStereoStats(
++            D3D9_STEREO_STATS* pStats) {
++      return m_device->StereoGetStats(pStats);
++    }
++
++    // ---- OpenXR --------------------------------------------------------------
++
++    HRESULT STDMETHODCALLTYPE GetDeviceDesc(
++            D3D9_VR_DEVICE_DESC* pDesc) {
++      if (unlikely(pDesc == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      const auto& device = m_device->GetDXVKDevice();
++
++      pDesc->Instance         = device->instance()->handle();
++      pDesc->PhysicalDevice   = device->adapter()->handle();
++      pDesc->Device           = device->handle();
++      pDesc->Queue            = device->queues().graphics.queueHandle;
++      pDesc->QueueFamilyIndex = device->queues().graphics.queueFamily;
++      pDesc->QueueIndex       = device->queues().graphics.queueIndex;
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE CopySurfaceToImage(
++            IDirect3DSurface9*            pSurface,
++      const D3D9_VR_EXTERNAL_IMAGE*       pDst,
++            INT                           DstX,
++            INT                           DstY,
++            BOOL                          WaitForCopy) {
++      if (unlikely(pSurface == nullptr || pDst == nullptr || !pDst->Image))
++        return D3DERR_INVALIDCALL;
++
++      D3D9DeviceLock lock = m_device->LockDeviceExclusive();
++
++      auto* tex = static_cast<D3D9Surface*>(pSurface)->GetCommonTexture();
++      if (unlikely(tex == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      const Rc<DxvkImage> srcImage = tex->GetImage();
++      if (unlikely(srcImage == nullptr
++       || srcImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT))
++        return D3DERR_INVALIDCALL;
++
++      const VkExtent3D extent = srcImage->mipLevelExtent(0);
++
++      if (unlikely(DstX < 0 || DstY < 0
++       || uint32_t(DstX) + extent.width  > pDst->Width
++       || uint32_t(DstY) + extent.height > pDst->Height))
++        return D3DERR_INVALIDCALL;
++
++      Rc<DxvkImage> dstImage = WrapExternalImage(*pDst);
++      if (unlikely(dstImage == nullptr))
++        return D3DERR_INVALIDCALL;
++
++      const VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++      const VkFormat srcFormat = srcImage->info().format;
++
++      if (LinearFormat(srcFormat) == LinearFormat(pDst->Format)) {
++        // Same channel layout: the bits go across unchanged, which is what
++        // is wanted even from UNORM to SRGB -- the game's back buffer holds
++        // gamma-encoded colour in a UNORM image.
++        m_device->EmitCs([
++          cDstImage  = dstImage,
++          cSrcImage  = srcImage,
++          cLayers    = layers,
++          cDstOffset = VkOffset3D { DstX, DstY, 0 },
++          cExtent    = extent
++        ] (DxvkContext* ctx) {
++          ctx->copyImage(
++            cDstImage, cLayers, cDstOffset,
++            cSrcImage, cLayers, VkOffset3D { 0, 0, 0 },
++            cExtent);
++        });
++      } else {
++        // Different channel order (BGRA into RGBA): a blit. Reading the
++        // source through its sRGB view when the destination is sRGB makes
++        // the decode and the encode cancel, so the colours still match.
++        if (!m_blitReported) {
++          m_blitReported = true;
++          Logger::warn(str::format("D3D9VR: source format ", srcFormat,
++            " and swapchain format ", pDst->Format,
++            " differ in layout; blitting instead of copying"));
++        }
++
++        const VkFormat srcSrgb = tex->GetFormatMapping().FormatSrgb;
++
++        DxvkImageViewKey dstViewInfo;
++        dstViewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++        dstViewInfo.usage      = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        dstViewInfo.format     = pDst->Format;
++        dstViewInfo.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
++        dstViewInfo.mipIndex   = 0;
++        dstViewInfo.mipCount   = 1;
++        dstViewInfo.layerIndex = 0;
++        dstViewInfo.layerCount = 1;
++
++        DxvkImageViewKey srcViewInfo = dstViewInfo;
++        srcViewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
++        srcViewInfo.usage      = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        srcViewInfo.format     = (IsSrgbFormat(pDst->Format) && srcSrgb)
++          ? srcSrgb : srcFormat;
++
++        std::array<VkOffset3D, 2> dstOffsets = {{
++          { DstX, DstY, 0 },
++          { DstX + int32_t(extent.width), DstY + int32_t(extent.height), 1 } }};
++        std::array<VkOffset3D, 2> srcOffsets = {{
++          { 0, 0, 0 },
++          { int32_t(extent.width), int32_t(extent.height), 1 } }};
++
++        m_device->EmitCs([
++          cDstView    = dstImage->createView(dstViewInfo),
++          cSrcView    = srcImage->createView(srcViewInfo),
++          cDstOffsets = dstOffsets,
++          cSrcOffsets = srcOffsets
++        ] (DxvkContext* ctx) {
++          ctx->blitImageView(
++            cDstView, cDstOffsets.data(),
++            cSrcView, cSrcOffsets.data(),
++            VK_FILTER_NEAREST);
++        });
++      }
++
++      if (WaitForCopy) {
++        m_device->WaitForResource(*dstImage,
++          DxvkCsThread::SynchronizeAll, 0);
++      }
++
++      return D3D_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE ReleaseExternalImages() {
++      if (m_externalImages.empty())
++        return D3D_OK;
++
++      // Nothing may still be reading or writing them when the runtime
++      // destroys the swapchain behind these handles.
++      D3D9DeviceLock lock = m_device->LockDeviceExclusive();
++
++      m_device->Flush();
++      m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++      m_device->GetDXVKDevice()->waitForIdle();
++      m_externalImages.clear();
++      return D3D_OK;
++    }
++
++  private:
++
++    static VkFormat LinearFormat(VkFormat Format) {
++      switch (Format) {
++        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
++        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
++        default:                      return Format;
++      }
++    }
++
++    static bool IsSrgbFormat(VkFormat Format) {
++      return LinearFormat(Format) != Format;
++    }
++
++    // DXVK only copies between images it knows, so each swapchain image is
++    // imported once. shared makes DXVK return it to its default layout at
++    // the end of every submission, which is the layout the runtime expects
++    // it released in.
++    Rc<DxvkImage> WrapExternalImage(const D3D9_VR_EXTERNAL_IMAGE& Image) {
++      for (const auto& entry : m_externalImages) {
++        if (entry.first == Image.Image)
++          return entry.second;
++      }
++
++      DxvkImageCreateInfo info;
++      info.type          = VK_IMAGE_TYPE_2D;
++      info.format        = Image.Format;
++      info.flags         = 0u;
++      info.sampleCount   = VK_SAMPLE_COUNT_1_BIT;
++      info.extent        = { Image.Width, Image.Height, 1u };
++      info.numLayers     = 1u;
++      info.mipLevels     = 1u;
++      info.usage         = VK_IMAGE_USAGE_TRANSFER_DST_BIT
++                         | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
++                         | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
++                         | VK_IMAGE_USAGE_SAMPLED_BIT;
++      info.stages        = VK_PIPELINE_STAGE_TRANSFER_BIT
++                         | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
++                         | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++      info.access        = VK_ACCESS_TRANSFER_WRITE_BIT
++                         | VK_ACCESS_TRANSFER_READ_BIT
++                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
++                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
++                         | VK_ACCESS_SHADER_READ_BIT;
++      info.tiling        = VK_IMAGE_TILING_OPTIMAL;
++      info.layout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++      info.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++      info.shared        = VK_TRUE;
++      info.debugName     = "OpenXR swapchain image";
++
++      Rc<DxvkImage> image = m_device->GetDXVKDevice()->importImage(
++        info, VkImage(Image.Image), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++
++      m_externalImages.emplace_back(Image.Image, image);
++      Logger::info(str::format("D3D9VR: imported ", Image.Width, "x",
++        Image.Height, " swapchain image, format ", Image.Format));
++      return image;
++    }
++
++    // ---- A VkImage HANDED OUTSIDE DXVK MUST NOT MOVE -------------------------
++    //
++    // DXVK 2.5+ relocates images to defragment video memory, and to evict them
++    // when over budget: a new VkImage is created, the contents copied, and the
++    // old VkImage destroyed once DXVK's OWN work on it has finished. SteamVR's
++    // work is not DXVK's. It copies from the handle GetVRDesc gave it -- so a
++    // relocation leaves it copying from a destroyed image.
++    //
++    // That is the crash reported 2026-09-11 and 2026-09-21: ACCESS_VIOLATION
++    // reading 0x1E0 in nvoglv32.dll, from vrclient.dll's vkCmdCopyImage. The
++    // 09-21 minidump settled it: the copy's SOURCE -- our eye image -- was a
++    // freed driver object (no vtable at +0, no memory bound), while SteamVR's
++    // destination was intact.
++    //
++    // DXVK's own interop does this for the same reason (D3D11Device::LockImage):
++    // stableGpuAddress takes the image out of relocation for good. Only the
++    // stable-address bit is requested, so the fast path in
++    // ensureImageCompatibility applies -- no barrier, no render pass ended --
++    // and running it ahead of queued work on the high-priority queue is safe.
++    // Synchronous, so the handle read after it is final.
++    void PinImage(const Rc<DxvkImage>& image) {
++      D3D9DeviceLock lock = m_device->LockDeviceExclusive();
++
++      if (!image->canRelocate())
++        return;
++
++      auto chunk = m_device->AllocCsChunk();
++      chunk->push([cImage = image] (DxvkContext* ctx) {
++        DxvkImageUsageInfo usage;
++        usage.stableGpuAddress = VK_TRUE;
++        ctx->ensureImageCompatibility(cImage, usage);
++      });
++      m_device->InjectCsChunk(std::move(chunk), true);
++
++      Logger::info(str::format("D3D9VR: pinned ", image->info().extent.width, "x",
++        image->info().extent.height, " image against relocation -- it is being handed "
++        "to the VR runtime", image->canRelocate() ? ", but it is STILL RELOCATABLE" : ""));
++    }
++
++    D3D9DeviceEx*  m_device;
++    D3D9DeviceLock m_lock;
++
++    std::vector<std::pair<uint64_t, Rc<DxvkImage>>> m_externalImages;
++    bool m_blitReported = false;
++
++  };
++
++}
++
++// Absent from builds without the single-pass methods, so sinvr.dll can tell
++// whether calling them is safe before it touches the vtable.
++// 2: View0 in the frame description, fixed-function draws corrected.
++extern "C" uint32_t __stdcall SinVRStereoVersion() {
++  return 2u;
++}
++
++// 1: GetDeviceDesc, CopySurfaceToImage, ReleaseExternalImages, and the OpenXR
++// extension provider asking sinvr.dll for its lists.
++extern "C" uint32_t __stdcall SinVROpenXRVersion() {
++  return 1u;
++}
++
++extern "C" HRESULT __stdcall Direct3DCreateVR9(
++        IDirect3DDevice9* pDevice,
++        IDirect3DVR9**    ppInterface) {
++  if (pDevice == nullptr || ppInterface == nullptr)
++    return D3DERR_INVALIDCALL;
++
++  // Whether D3DCREATE_MULTITHREADED was requested decides whether stock DXVK's
++  // LockDevice() locks anything at all. The VR path no longer depends on it --
++  // it uses LockDeviceExclusive -- but knowing which case we are in is the
++  // difference between "that race was impossible" and "that race was wide open".
++  const bool multithreaded =
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice)->IsDeviceMultithreaded();
++
++  dxvk::Logger::info(multithreaded
++    ? "D3D9VR: device is D3DCREATE_MULTITHREADED"
++    : "D3D9VR: device is NOT D3DCREATE_MULTITHREADED -- "
++      "stock LockDevice() locks nothing on this device");
++
++  *ppInterface = new dxvk::D3D9VR(pDevice);
++  return D3D_OK;
++}
+diff --git b/src/d3d9/d3d9_vr.h b/src/d3d9/d3d9_vr.h
+new file mode 100644
+index 0000000..31f05ed
+--- /dev/null
++++ b/src/d3d9/d3d9_vr.h
+@@ -0,0 +1,129 @@
++#pragma once
++
++// IDirect3DVR9 -- hands the Vulkan handles behind a D3D9 surface to a VR runtime.
++//
++// OpenVR and OpenXR cannot accept a D3D9 texture. Because DXVK *is* Vulkan
++// underneath, the eye buffers already exist as VkImages; this interface simply
++// exposes them, so submission costs nothing -- no readback, no copy, and no
++// D3D9Ex shared-surface workaround.
++//
++// The fields of D3D9_TEXTURE_VR_DESC are laid out to match the leading members
++// of vr::VRVulkanTextureData_t exactly, so a filled desc can be handed straight
++// to IVRCompositor::Submit.
++//
++// Adapted for DXVK 3.0.2 from the equivalent file in L4D2VR's DXVK 2.6.1 fork,
++// trimmed to the handle-accessor role: that version calls back into the mod's
++// own globals, which we deliberately avoid. SiN VR lives in its own DLL and
++// reaches this interface through the exported Direct3DCreateVR9 below.
++
++#include <d3d9.h>
++
++#include "d3d9_stereo.h"
++
++#define VK_USE_PLATFORM_WIN32_KHR 1
++#include <vulkan/vulkan.h>
++#undef VK_USE_PLATFORM_WIN32_KHR
++
++struct D3D9_TEXTURE_VR_DESC {
++  uint64_t         Image;            // VkImage, as uint64_t to match OpenVR
++  VkDevice         Device;
++  VkPhysicalDevice PhysicalDevice;
++  VkInstance       Instance;
++  VkQueue          Queue;
++  uint32_t         QueueFamilyIndex;
++
++  uint32_t         Width;
++  uint32_t         Height;
++  VkFormat         Format;
++  uint32_t         SampleCount;
++};
++
++// Everything XrGraphicsBindingVulkanKHR wants to know about DXVK's device.
++struct D3D9_VR_DEVICE_DESC {
++  VkInstance       Instance;
++  VkPhysicalDevice PhysicalDevice;
++  VkDevice         Device;
++  VkQueue          Queue;
++  uint32_t         QueueFamilyIndex;
++  uint32_t         QueueIndex;       // within the family
++};
++
++// A VkImage DXVK does not own: an OpenXR swapchain image. The runtime hands
++// these out in COLOR_ATTACHMENT_OPTIMAL and wants them back that way.
++struct D3D9_VR_EXTERNAL_IMAGE {
++  uint64_t         Image;
++  VkFormat         Format;
++  uint32_t         Width;
++  uint32_t         Height;
++};
++
++MIDL_INTERFACE("b1c3f2d4-5a6e-4f70-9c81-2d3e4f5a6b7c")
++IDirect3DVR9 : public IUnknown {
++  // Fills pDesc with the Vulkan handles backing pSurface.
++  virtual HRESULT STDMETHODCALLTYPE GetVRDesc(
++          IDirect3DSurface9*    pSurface,
++          D3D9_TEXTURE_VR_DESC* pDesc) = 0;
++
++  // Transitions the surface to TRANSFER_SRC_OPTIMAL, which is the layout the
++  // compositor requires on submit. Pass TRUE to also wait for the resource.
++  virtual HRESULT STDMETHODCALLTYPE TransferSurface(
++          IDirect3DSurface9* pSurface,
++          BOOL               waitResourceIdle) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE LockDevice() = 0;
++  virtual HRESULT STDMETHODCALLTYPE UnlockDevice() = 0;
++
++  // VkQueue is externally synchronized and DXVK's submit thread also uses it,
++  // so the queue must be held across an OpenVR submit or the two race.
++  virtual HRESULT STDMETHODCALLTYPE LockSubmissionQueue() = 0;
++  virtual HRESULT STDMETHODCALLTYPE UnlockSubmissionQueue() = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE WaitDeviceIdle() = 0;
++
++  // ---- Single-pass stereo (SiN VR). Appended: the order above is ABI. ----
++  //
++  // Begin/End bracket eye 0's render. Every command in between is copied as it
++  // runs; ReplayStereo runs the copies again with each vertex position
++  // corrected for eye 1. pStereoTarget is the surface the eye is rendered into
++  // (the backbuffer); draws into anything else are replayed unchanged. Call
++  // ReplayStereo once per recorded pass, after eye 0's image has been copied
++  // out. See d3d9_stereo.h.
++  virtual HRESULT STDMETHODCALLTYPE BeginStereoRecord(
++          IDirect3DSurface9* pStereoTarget) = 0;
++  virtual HRESULT STDMETHODCALLTYPE EndStereoRecord() = 0;
++  virtual HRESULT STDMETHODCALLTYPE ReplayStereo(
++    const D3D9_STEREO_FRAME_DESC* pDesc) = 0;
++  virtual HRESULT STDMETHODCALLTYPE GetStereoStats(
++          D3D9_STEREO_STATS* pStats) = 0;
++
++  // ---- OpenXR (SiN VR). Appended: the order above is ABI. ----
++
++  virtual HRESULT STDMETHODCALLTYPE GetDeviceDesc(
++          D3D9_VR_DEVICE_DESC* pDesc) = 0;
++
++  // Copies all of pSurface to (DstX, DstY) in the external image. With
++  // WaitForCopy the call returns once the GPU has finished it. Must not be
++  // called with the submission queue locked.
++  virtual HRESULT STDMETHODCALLTYPE CopySurfaceToImage(
++          IDirect3DSurface9*            pSurface,
++    const D3D9_VR_EXTERNAL_IMAGE*       pDst,
++          INT                           DstX,
++          INT                           DstY,
++          BOOL                          WaitForCopy) = 0;
++
++  // Drops every wrapper made for an external image, after the GPU is done
++  // with them. Call before the runtime destroys the swapchain, and not with
++  // the submission queue locked.
++  virtual HRESULT STDMETHODCALLTYPE ReleaseExternalImages() = 0;
++};
++
++#ifdef _MSC_VER
++struct __declspec(uuid("b1c3f2d4-5a6e-4f70-9c81-2d3e4f5a6b7c")) IDirect3DVR9;
++#else
++__CRT_UUID_DECL(IDirect3DVR9, 0xb1c3f2d4, 0x5a6e, 0x4f70, 0x9c, 0x81, 0x2d, 0x3e, 0x4f, 0x5a, 0x6b, 0x7c);
++#endif
++
++// Exported from d3d9.dll. Resolve with GetProcAddress and pass the live device.
++extern "C" HRESULT __stdcall Direct3DCreateVR9(
++        IDirect3DDevice9* pDevice,
++        IDirect3DVR9**    ppInterface);
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index 1ce6f2e..248588f 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -14,6 +14,7 @@ d3d9_shaders = files([
+ ])
+ 
+ d3d9_src = [
++  'd3d9_vr.cpp',
+   'd3d9_main.cpp',
+   'd3d9_interface.cpp',
+   'd3d9_adapter.cpp',
+diff --git a/src/d3d9/shaders/d3d9_fixed_function_common.glsl b/src/d3d9/shaders/d3d9_fixed_function_common.glsl
+index 19ec18b..f29ca3d 100644
+--- a/src/d3d9/shaders/d3d9_fixed_function_common.glsl
++++ b/src/d3d9/shaders/d3d9_fixed_function_common.glsl
+@@ -59,6 +59,7 @@ spirv_instruction(set = "GLSL.std.450", id = 81) vec4 spvNClamp(vec4, vec4, vec4
+ #define CBV_VS_CLIP_PLANES      0
+ #define CBV_VS_FIXED_FUNCTION   1
+ #define CBV_VS_VERTEX_BLEND     2
++#define CBV_VS_STEREO           7
+ 
+ #define CBV_PS_SHARED           5
+ 
+diff --git a/src/d3d9/shaders/d3d9_fixed_function_vert.vert b/src/d3d9/shaders/d3d9_fixed_function_vert.vert
+index d28b967..8a7485b 100644
+--- a/src/d3d9/shaders/d3d9_fixed_function_vert.vert
++++ b/src/d3d9/shaders/d3d9_fixed_function_vert.vert
+@@ -165,6 +165,13 @@ uniform ClipPlanes {
+     vec4 clipPlanes[MaxClipPlaneCount];
+ };
+ 
++// SiN VR single-pass stereo: rows of the clip-space correction for this
++// draw. Identity except while eye 1 is being replayed.
++layout(set = CBV_SET, binding = CBV_VS_STEREO, std140)
++uniform StereoCorrection {
++    vec4 stereoRows[4];
++};
++
+ layout(push_constant, scalar, row_major)
+ uniform RenderStates {
+     D3D9SharedPushData global;
+@@ -704,7 +711,9 @@ Lighting computeLighting(vec4 vertex, vec3 normal) {
+ void main() {
+     Vertex vtx = transformVertex();
+ 
+-    gl_Position = vtx.transformed;
++    vec4 pos = vtx.transformed;
++    gl_Position = vec4(dot(stereoRows[0], pos), dot(stereoRows[1], pos),
++                       dot(stereoRows[2], pos), dot(stereoRows[3], pos));
+     gl_PointSize = calculatePointSize(vtx.coord);
+ 
+     emitVsClipping(vtx.coord);
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 7c6a4c8..b4fb73b 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -211,11 +211,17 @@ namespace dxvk {
+ 
+   
+   void DxvkContext::beginQuery(const Rc<DxvkQuery>& query) {
++    if (unlikely(m_stereoReplay))
++      return;
++
+     m_queryManager.enableQuery(m_cmd, query);
+   }
+ 
+ 
+   void DxvkContext::endQuery(const Rc<DxvkQuery>& query) {
++    if (unlikely(m_stereoReplay))
++      return;
++
+     m_queryManager.disableQuery(m_cmd, query);
+   }
+   
+@@ -1344,6 +1350,23 @@ namespace dxvk {
+   void DxvkContext::invalidateBuffer(
+     const Rc<DxvkBuffer>&           buffer,
+           Rc<DxvkResourceAllocation>&& slice) {
++    if (unlikely(m_stereoReplay || m_stereoTracking)) {
++      // Remember the storage this buffer had when the replay (or the
++      // recording) began, once per buffer.
++      auto& list = m_stereoReplay ? m_stereoRestore : m_stereoRecordStart;
++      bool known = false;
++
++      for (const auto& e : list) {
++        if (e.first == buffer) {
++          known = true;
++          break;
++        }
++      }
++
++      if (!known)
++        list.emplace_back(buffer, buffer->storage());
++    }
++
+     Rc<DxvkResourceAllocation> prevAllocation = buffer->assignStorage(std::move(slice));
+     m_cmd->track(std::move(prevAllocation));
+ 
+@@ -3138,6 +3161,9 @@ namespace dxvk {
+ 
+ 
+   void DxvkContext::signalGpuEvent(const Rc<DxvkEvent>& event) {
++    if (unlikely(m_stereoReplay))
++      return;
++
+     this->endCurrentPass(true);
+     
+     Rc<DxvkGpuEvent> gpuEvent = m_common->eventPool().allocEvent();
+@@ -3198,25 +3224,83 @@ namespace dxvk {
+   
+   
+   void DxvkContext::writeTimestamp(const Rc<DxvkQuery>& query) {
++    if (unlikely(m_stereoReplay))
++      return;
++
+     m_queryManager.writeTimestamp(m_cmd, query);
+   }
+ 
+ 
+   void DxvkContext::signal(const Rc<sync::Signal>& signal, uint64_t value) {
++    // A replayed signal would send a timeline BACKWARDS.
++    if (unlikely(m_stereoReplay))
++      return;
++
+     m_cmd->queueSignal(signal, value);
+   }
+ 
+ 
+   void DxvkContext::waitFence(const Rc<DxvkFence>& fence, uint64_t value) {
++    if (unlikely(m_stereoReplay))
++      return;
++
+     m_cmd->waitFence(fence, value);
+   }
+ 
+ 
+   void DxvkContext::signalFence(const Rc<DxvkFence>& fence, uint64_t value) {
++    if (unlikely(m_stereoReplay))
++      return;
++
+     m_cmd->signalFence(fence, value);
+   }
+ 
+ 
++  void DxvkContext::beginStereoTracking() {
++    m_stereoRecordStart.clear();
++    m_stereoTracking = true;
++  }
++
++
++  void DxvkContext::cancelStereoTracking() {
++    m_stereoTracking = false;
++    m_stereoRecordStart.clear();
++  }
++
++
++  void DxvkContext::beginStereoReplay() {
++    m_stereoTracking = false;
++    m_stereoRestore.clear();
++    m_stereoReplay = true;
++
++    // Rewind every buffer renamed since recording began to the storage it
++    // had then. Draws recorded before a buffer's first rename in the pass
++    // read that storage; the replay must too. invalidateBuffer, now in
++    // replay mode, remembers the current storage for endStereoReplay.
++    for (auto& e : m_stereoRecordStart) {
++      if (e.second != nullptr && e.first->storage() != e.second)
++        invalidateBuffer(e.first, std::move(e.second));
++    }
++
++    m_stereoRecordStart.clear();
++  }
++
++
++  void DxvkContext::endStereoReplay() {
++    m_stereoReplay = false;
++
++    // The replay re-applied the recorded pass's buffer renames. Everything
++    // emitted after the replay expects the storage each buffer had before
++    // it, so put that back -- in reverse, though each buffer appears once.
++    for (auto i = m_stereoRestore.rbegin(); i != m_stereoRestore.rend(); i++) {
++      if (i->second != nullptr && i->first->storage() != i->second)
++        invalidateBuffer(i->first, std::move(i->second));
++    }
++
++    m_stereoRestore.clear();
++  }
++
++
+   bool DxvkContext::needsDrawBarriers() {
+     return m_state.gp.flags.test(DxvkGraphicsPipelineFlag::UnrollMergedDraws)
+       && !m_barrierControl.test(DxvkBarrierControl::GraphicsAllowReadWriteOverlap);
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 2d73c55..f26b405 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -1284,6 +1284,38 @@ namespace dxvk {
+      */
+     void signalFence(const Rc<DxvkFence>& fence, uint64_t value);
+ 
++    /**
++     * \brief SiN VR single-pass stereo: starts tracking buffer renames
++     *
++     * Called when an eye pass starts recording. Until the replay begins,
++     * the first rename of every buffer remembers the storage it had, so the
++     * replay can start from exactly the data the recorded pass saw.
++     */
++    void beginStereoTracking();
++
++    /**
++     * \brief Stops tracking without a replay
++     */
++    void cancelStereoTracking();
++
++    /**
++     * \brief SiN VR single-pass stereo: starts replaying a recorded pass
++     *
++     * While replaying, queries, GPU events, signals and fence operations
++     * are skipped (they already happened once), and every buffer the replay
++     * renames is put back to the storage it had before the replay started.
++     */
++    void beginStereoReplay();
++
++    /**
++     * \brief Ends a replay and restores renamed buffers
++     */
++    void endStereoReplay();
++
++    bool isStereoReplay() const {
++      return m_stereoReplay;
++    }
++
+     /**
+      * \brief Begins a debug label region
+      *
+@@ -1386,6 +1418,12 @@ namespace dxvk {
+       std::vector<DxvkLegacyDescriptor> infos;
+     } m_legacyDescriptors;
+ 
++    // SiN VR single-pass stereo replay state
++    bool m_stereoReplay = false;
++    bool m_stereoTracking = false;
++    std::vector<std::pair<Rc<DxvkBuffer>, Rc<DxvkResourceAllocation>>> m_stereoRestore;
++    std::vector<std::pair<Rc<DxvkBuffer>, Rc<DxvkResourceAllocation>>> m_stereoRecordStart;
++
+     std::array<Rc<DxvkSampler>, MaxNumSamplerSlots> m_samplers;
+     std::array<DxvkBufferSlice, MaxNumUniformBufferSlots> m_uniformBuffers;
+     std::array<DxvkViewPair, MaxNumResourceSlots> m_resources;
+diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
+index 06f6aa4..28ab1f3 100644
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -14,11 +14,19 @@ namespace dxvk {
+   
+   void DxvkCsChunk::init(DxvkCsChunkFlags flags) {
+     m_flags = flags;
++    m_recorder = nullptr;
+   }
+ 
+ 
+   void DxvkCsChunk::executeAll(DxvkContext* ctx) {
+     auto cmd = m_head;
++
++    // SiN VR single-pass stereo: copy each command of a recorded eye pass
++    // before it runs (and possibly moves from its captures).
++    if (unlikely(m_recorder != nullptr)) {
++      for (auto c = m_head; c != nullptr; c = c->next())
++        m_recorder->record(c);
++    }
+     
+     if (m_flags.test(DxvkCsChunkFlag::SingleUse)) {
+       m_commandOffset = 0;
+@@ -54,6 +62,7 @@ namespace dxvk {
+     m_next = &m_head;
+ 
+     m_commandOffset = 0;
++    m_recorder = nullptr;
+   }
+   
+   
+diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
+index b4d98c3..6dcb57f 100644
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -14,6 +14,8 @@ namespace dxvk {
+ 
+   constexpr static size_t DxvkCsChunkSize = 16384;
+ 
++  class DxvkCsChunk;
++
+   /**
+    * \brief Command stream operation
+    * 
+@@ -53,6 +55,15 @@ namespace dxvk {
+      */
+     virtual void exec(DxvkContext* ctx) = 0;
+ 
++    /**
++     * \brief Copies the command into another chunk (SiN VR single-pass)
++     *
++     * Called on the CS thread BEFORE exec, so captures that exec moves
++     * from are still intact. The copy runs once, later, in the replay.
++     * \returns 1 if copied, 0 if \c dst is full, -1 if not copyable
++     */
++    virtual int cloneInto(DxvkCsChunk* dst) const = 0;
++
+   private:
+ 
+     DxvkCsCmd* m_next = nullptr;
+@@ -80,6 +91,8 @@ namespace dxvk {
+     void exec(DxvkContext* ctx) {
+       m_command(ctx);
+     }
++
++    int cloneInto(DxvkCsChunk* dst) const;
+     
+   private:
+     
+@@ -167,6 +180,8 @@ namespace dxvk {
+       return &m_data;
+     }
+ 
++    int cloneInto(DxvkCsChunk* dst) const;
++
+   private:
+ 
+     alignas(std::max(alignof(T), alignof(M)))
+@@ -299,6 +314,15 @@ namespace dxvk {
+      * \param [in] flags Chunk flags
+      */
+     void init(DxvkCsChunkFlags flags);
++
++    /**
++     * \brief Copies every command into \c recorder as it executes
++     *
++     * SiN VR single-pass stereo. Set on the chunks of a recorded eye pass.
++     */
++    void setRecorder(class DxvkCsRecorder* recorder) {
++      m_recorder = recorder;
++    }
+     
+     /**
+      * \brief Executes all commands
+@@ -326,6 +350,8 @@ namespace dxvk {
+     DxvkCsCmd** m_next = &m_head;
+ 
+     DxvkCsChunkFlags m_flags;
++
++    class DxvkCsRecorder* m_recorder = nullptr;
+     
+     alignas(64)
+     char m_data[DxvkCsChunkSize];
+@@ -474,6 +500,124 @@ namespace dxvk {
+   };
+ 
+ 
++  /**
++   * \brief SiN VR single-pass stereo: command recorder
++   *
++   * Holds copies of every command of one recorded eye pass, made on the
++   * CS thread just before each original runs. All access happens on the
++   * CS thread (the chunks it copies from, and the replay command that
++   * plays the copies back), so it needs no lock.
++   */
++  class DxvkCsRecorder : public RcObject {
++
++  public:
++
++    explicit DxvkCsRecorder(DxvkCsChunkPool* pool)
++    : m_pool(pool) { }
++
++    /// Drops any previous recording and starts a new one
++    void begin() {
++      m_chunks.clear();
++      m_current = DxvkCsChunkRef();
++      m_failed = false;
++      m_commands = 0u;
++      m_active = true;
++    }
++
++    /// Copies one command. Called from DxvkCsChunk::executeAll.
++    void record(const DxvkCsCmd* cmd) {
++      if (!m_active || m_failed)
++        return;
++
++      for (uint32_t attempt = 0u; attempt < 2u; attempt++) {
++        if (!m_current) {
++          m_current = DxvkCsChunkRef(m_pool->allocChunk(DxvkCsChunkFlag::SingleUse), m_pool);
++          m_chunks.push_back(m_current);
++        }
++
++        int result = cmd->cloneInto(m_current.operator->());
++
++        if (result > 0) {
++          m_commands += 1u;
++          return;
++        }
++
++        if (result < 0) {
++          m_failed = true;
++          return;
++        }
++
++        // Chunk full: a fresh one always fits a single command
++        m_current = DxvkCsChunkRef();
++      }
++
++      m_failed = true;
++    }
++
++    /// Stops copying. Called once the recorded pass has executed.
++    void end() {
++      m_active = false;
++      m_current = DxvkCsChunkRef();
++    }
++
++    bool failed() const { return m_failed; }
++    bool empty() const { return m_chunks.empty(); }
++    uint32_t commandCount() const { return m_commands; }
++
++    /// Hands out the recorded chunks and forgets them
++    std::vector<DxvkCsChunkRef> take() {
++      std::vector<DxvkCsChunkRef> result = std::move(m_chunks);
++      m_chunks.clear();
++      m_current = DxvkCsChunkRef();
++      return result;
++    }
++
++  private:
++
++    DxvkCsChunkPool*            m_pool;
++    std::vector<DxvkCsChunkRef> m_chunks;
++    DxvkCsChunkRef              m_current;
++    bool                        m_failed   = false;
++    bool                        m_active   = false;
++    uint32_t                    m_commands = 0u;
++
++  };
++
++
++  template<typename T>
++  int DxvkCsTypedCmd<T>::cloneInto(DxvkCsChunk* dst) const {
++    if constexpr (std::is_copy_constructible_v<T>) {
++      T copy(m_command);
++      return dst->push(copy) ? 1 : 0;
++    } else {
++      return -1;
++    }
++  }
++
++
++  template<typename T, typename M>
++  int DxvkCsDataCmd<T, M>::cloneInto(DxvkCsChunk* dst) const {
++    if constexpr (std::is_copy_constructible_v<T> && std::is_copy_constructible_v<M>) {
++      T copy(m_command);
++
++      size_t count = m_data.count();
++      DxvkCsDataBlock* block = dst->pushCmd<M, T>(copy, count);
++
++      if (!block)
++        return 0;
++
++      auto src = reinterpret_cast<const M*>(const_cast<DxvkCsDataBlock&>(m_data).first());
++
++      for (size_t i = 0; i < count; i++)
++        new (block->at(i)) M(src[i]);
++
++      return 1;
++    } else {
++      return -1;
++    }
++  }
++
++
+   /**
+    * \brief Queue type
+    */
+diff --git a/src/dxvk/dxvk_instance.cpp b/src/dxvk/dxvk_instance.cpp
+index 3041def..a521914 100644
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -42,8 +42,9 @@ namespace dxvk {
+     // Initialize extension providers
+     m_extProviders.push_back(&DxvkPlatformExts::s_instance);
+ #ifdef _WIN32
+-    m_extProviders.push_back(&VrInstance::s_instance);
++    // SiN VR: OpenXR first; the OpenVR provider asks it whether it is in use.
+     m_extProviders.push_back(&DxvkXrProvider::s_instance);
++    m_extProviders.push_back(&VrInstance::s_instance);
+ #endif
+ 
+     Logger::info("Extension providers:");
+diff --git a/src/dxvk/dxvk_openvr.cpp b/src/dxvk/dxvk_openvr.cpp
+index c544ffb..e445109 100644
+--- a/src/dxvk/dxvk_openvr.cpp
++++ b/src/dxvk/dxvk_openvr.cpp
+@@ -1,5 +1,6 @@
+ #include "dxvk_instance.h"
+ #include "dxvk_openvr.h"
++#include "dxvk_openxr.h"
+ 
+ #ifdef __GNUC__
+ #pragma GCC diagnostic ignored "-Wnon-virtual-dtor"
+@@ -52,7 +53,9 @@ namespace dxvk {
+   void VrInstance::initInstanceExtensions() {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+ 
+-    if (m_no_vr || m_initializedDevExt)
++    // SiN VR: running on OpenXR, no second VR client. initDeviceExtensions
++    // then returns by itself, because there is no compositor.
++    if (m_no_vr || m_initializedDevExt || DxvkXrProvider::s_instance.isModRuntimeActive())
+         return;
+ 
+     if (!m_vr_key)
+diff --git a/src/dxvk/dxvk_openxr.cpp b/src/dxvk/dxvk_openxr.cpp
+index 9b304d8..2bf5e4b 100644
+--- a/src/dxvk/dxvk_openxr.cpp
++++ b/src/dxvk/dxvk_openxr.cpp
+@@ -43,6 +43,9 @@ namespace dxvk {
+   void DxvkXrProvider::initInstanceExtensions() {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+ 
++    if (m_modRuntime || this->queryModRuntime())
++      return;
++
+     if (!m_wineOxr)
+       m_wineOxr = this->loadLibrary();
+ 
+@@ -59,6 +62,37 @@ namespace dxvk {
+   }
+ 
+ 
++  // SiN VR: sinvr.dll owns the OpenXR instance. Asking it here, rather than
++  // having it leave the lists somewhere beforehand, is what guarantees the
++  // order OpenXR needs -- runtime first, then the VkInstance and VkDevice with
++  // the extensions it names -- however the two DLLs happen to be loaded. The
++  // call starts the runtime the first time, so it can take seconds.
++  bool DxvkXrProvider::queryModRuntime() {
++    using PFN_SinVRXrVulkanExtensions = int (__cdecl*)(const char**, const char**);
++
++    HMODULE mod = ::GetModuleHandleA("sinvr.dll");
++    auto query = mod ? reinterpret_cast<PFN_SinVRXrVulkanExtensions>(
++      reinterpret_cast<void*>(::GetProcAddress(mod, "SinVRXrVulkanExtensions"))) : nullptr;
++
++    const char* instanceExtensions = nullptr;
++    const char* deviceExtensions = nullptr;
++
++    if (!query || !query(&instanceExtensions, &deviceExtensions)
++     || !instanceExtensions || !deviceExtensions)
++      return false;
++
++    m_insExtensions = parseExtensionList(instanceExtensions);
++    m_devExtensions = parseExtensionList(deviceExtensions);
++    m_initializedInsExt = true;
++    m_initializedDevExt = true;
++    m_modRuntime = true;
++
++    Logger::info(str::format("OpenXR: instance extensions for sinvr.dll: ", instanceExtensions));
++    Logger::info(str::format("OpenXR: device extensions for sinvr.dll: ", deviceExtensions));
++    return true;
++  }
++
++
+   bool DxvkXrProvider::loadFunctions() {
+     g_winexrFunctions.__wineopenxr_GetVulkanInstanceExtensions =
+         reinterpret_cast<PFN___wineopenxr_GetVulkanInstanceExtensions>(this->getSym("__wineopenxr_GetVulkanInstanceExtensions"));
+@@ -130,8 +164,10 @@ namespace dxvk {
+     std::stringstream strstream(str);
+     std::string       section;
+     
+-    while (std::getline(strstream, section, ' '))
+-      result.push_back(vk::makeExtension(section.c_str()));
++    while (std::getline(strstream, section, ' ')) {
++      if (!section.empty())
++        result.push_back(vk::makeExtension(section.c_str()));
++    }
+     
+     return result;
+   }
+diff --git a/src/dxvk/dxvk_openxr.h b/src/dxvk/dxvk_openxr.h
+index de18b0a..46c4da9 100644
+--- a/src/dxvk/dxvk_openxr.h
++++ b/src/dxvk/dxvk_openxr.h
+@@ -35,8 +35,20 @@ namespace dxvk {
+ 
+     static DxvkXrProvider s_instance;
+ 
++    /**
++     * \brief SiN VR: whether the mod runs on OpenXR this session
++     *
++     * Set by initInstanceExtensions. The OpenVR provider then stays out of
++     * the way: it would start an OpenVR client next to the OpenXR runtime.
++     */
++    bool isModRuntimeActive() const { return m_modRuntime; }
++
+   private:
+ 
++    bool m_modRuntime = false;
++
++    bool queryModRuntime();
++
+     dxvk::mutex           m_mutex;
+     HMODULE               m_wineOxr     = nullptr;
+ 
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 0bec839..8a06203 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -186,7 +186,7 @@ namespace dxvk {
+ 
+     LutHeader header = { };
+     header.magic = { 'D', 'X', 'V', 'K' };
+-    header.versionString = DXVK_VERSION;
++    header.versionString = DXVK_VERSION "+sinvr-sps3";
+ 
+     if (!writeHeader(m_lutFile, header)) {
+       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
+@@ -209,9 +209,9 @@ namespace dxvk {
+       return false;
+     }
+ 
+-    if (header.versionString != DXVK_VERSION) {
++    if (header.versionString != DXVK_VERSION "+sinvr-sps3") {
+       Logger::warn(str::format("Cache was created with DXVK version ", header.versionString,
+-        ", but current version is ", DXVK_VERSION, ". Discarding old cache."));
++        ", but current version is ", DXVK_VERSION "+sinvr-sps3", ". Discarding old cache."));
+       return false;
+     }
+ 
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index 556327c..e97f8df 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -20,11 +20,13 @@ namespace dxvk::env {
+ 
+   std::string getEnvVar(const char* name) {
+ #ifdef _WIN32
++    // SiN VR: upstream reads into MAX_PATH characters and silently returns
++    // nothing for a longer value -- DXVK_CONFIG from our launcher can be one.
+     std::vector<WCHAR> result;
+-    result.resize(MAX_PATH + 1);
++    result.resize(32768);
+ 
+-    DWORD len = ::GetEnvironmentVariableW(str::tows(name).c_str(), result.data(), MAX_PATH);
+-    if (!len || len >= MAX_PATH)
++    DWORD len = ::GetEnvironmentVariableW(str::tows(name).c_str(), result.data(), DWORD(result.size()));
++    if (!len || len >= result.size())
+       return "";
+     result.resize(len + 1);
+ 
+diff --git a/subprojects/dxbc-spirv/ir/ir.cpp b/subprojects/dxbc-spirv/ir/ir.cpp
+index 0b937f6..95e4197 100644
+--- a/subprojects/dxbc-spirv/ir/ir.cpp
++++ b/subprojects/dxbc-spirv/ir/ir.cpp
+@@ -229,6 +229,10 @@ Type makeLegacyClipPlaneType() {
+   for (uint32_t i = 0u; i < 6u; i++)
+     type.addStructMember(ScalarType::eF32, 4u);
+ 
++  /* SiN VR single-pass stereo matrix rows */
++  for (uint32_t i = 0u; i < 4u; i++)
++    type.addStructMember(ScalarType::eF32, 4u);
++
+   return type;
+ }
+ 
+diff --git a/subprojects/dxbc-spirv/ir/ir.h b/subprojects/dxbc-spirv/ir/ir.h
+index d57e176..79ff190 100644
+--- a/subprojects/dxbc-spirv/ir/ir.h
++++ b/subprojects/dxbc-spirv/ir/ir.h
+@@ -797,6 +797,12 @@ enum class LegacyClipPlaneLayout : uint32_t {
+   eClipPlane3       = 4u,
+   eClipPlane4       = 5u,
+   eClipPlane5       = 6u,
++  /* SiN VR single-pass stereo: rows of a clip-space matrix applied to the
++   * final vertex position (identity outside the stereo replay). */
++  eStereoRow0       = 7u,
++  eStereoRow1       = 8u,
++  eStereoRow2       = 9u,
++  eStereoRow3       = 10u,
+ };
+ 
+ Type makeLegacyClipPlaneType();
+diff --git a/subprojects/dxbc-spirv/sm3/sm3_converter.cpp b/subprojects/dxbc-spirv/sm3/sm3_converter.cpp
+index 81a3bf3..2a9dbbe 100644
+--- a/subprojects/dxbc-spirv/sm3/sm3_converter.cpp
++++ b/subprojects/dxbc-spirv/sm3/sm3_converter.cpp
+@@ -378,6 +378,24 @@ bool Converter::finalize(ir::Builder& builder, ShaderType shaderType) {
+       ir::Op::FunctionCall(ir::ScalarType::eVoid, m_clippingFunction)
+       .addParam(position)
+     );
++
++    /* SiN VR single-pass stereo: pos' = M * pos, M from the stereo CBV.
++     * After the clip distances on purpose: a clip-space plane evaluated
++     * at the uncorrected position is the same world-space plane. */
++    if (m_clipPlaneInput) {
++      auto vec4Type = ir::BasicType(ir::ScalarType::eF32, 4u);
++      std::array<ir::SsaDef, 4u> components;
++
++      for (uint32_t i = 0u; i < 4u; i++) {
++        auto row = builder.add(ir::Op::InputLoad(vec4Type, m_clipPlaneInput,
++          builder.makeConstant(uint32_t(ir::LegacyClipPlaneLayout::eStereoRow0) + i)));
++        components[i] = builder.add(emitFDot(ir::ScalarType::eF32, row, position));
++      }
++
++      auto corrected = ir::buildVector(builder, ir::ScalarType::eF32, components.size(), components.data());
++      m_ioMap.emitStereoScreenPosFix(builder, position, corrected);
++      m_ioMap.emitPositionStore(builder, corrected);
++    }
+   }
+ 
+   m_ioMap.finalize(builder);
+@@ -2526,6 +2544,8 @@ ir::SsaDef Converter::emitClippingInput(ir::Builder& builder) {
+     ir::makeLegacyClipPlaneType(), m_entryPoint.def,
+     ir::BuiltIn::eLegacyClipPlanes));
+ 
++  m_clipPlaneInput = input;
++
+   if (m_options.includeDebugNames) {
+     builder.add(ir::Op::DebugName(input, "clipPlanes"));
+     builder.add(ir::Op::DebugMemberName(input, uint32_t(ir::LegacyClipPlaneLayout::eClipPlaneCount), "count"));
+diff --git a/subprojects/dxbc-spirv/sm3/sm3_converter.h b/subprojects/dxbc-spirv/sm3/sm3_converter.h
+index 19f8a7e..93e7b4c 100644
+--- a/subprojects/dxbc-spirv/sm3/sm3_converter.h
++++ b/subprojects/dxbc-spirv/sm3/sm3_converter.h
+@@ -76,6 +76,7 @@ private:
+   ir::SsaDef       m_fogFunction = { };
+   ir::SsaDef       m_fogInput = { };
+   ir::SsaDef       m_clippingFunction = { };
++  ir::SsaDef       m_clipPlaneInput   = { };
+ 
+   uint32_t m_instructionCount = 0u;
+ 
+diff --git a/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp b/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp
+index 9201180..c810220 100644
+--- a/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp
++++ b/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp
+@@ -955,6 +955,106 @@ ir::SsaDef IoMap::getPositionValue(ir::Builder& builder) {
+ }
+ 
+ 
++void IoMap::emitPositionStore(ir::Builder& builder, ir::SsaDef value) {
++  dxbc_spv_assert(m_converter.getShaderInfo().getType() == ShaderType::eVertex);
++
++  const IoVarInfo* ioVar = findIoVar({ SemanticUsage::ePosition, 0u }, false);
++  dxbc_spv_assert(ioVar != nullptr);
++
++  auto componentType = ioVar->baseType.getBaseType(0u).getBaseType();
++
++  for (uint32_t i = 0u; i < 4u; i++) {
++    dxbc_spv_assert(ioVar->tempDefs[i]);
++    auto component = builder.add(ir::Op::CompositeExtract(componentType, value, builder.makeConstant(i)));
++    builder.add(ir::Op::TmpStore(ioVar->tempDefs[i], component));
++  }
++}
++
++
++void IoMap::emitStereoScreenPosFix(ir::Builder& builder, ir::SsaDef position, ir::SsaDef corrected) {
++  dxbc_spv_assert(m_converter.getShaderInfo().getType() == ShaderType::eVertex);
++
++  /* Screen-space texcoords come in two shapes in the Source shaders:
++   *   clip space:     (x, y, z, w)
++   *   texture space:  (0.5 (x + w), 0.5 (w - y), w) -- Refract_vs20's oT5,
++   *                   with w in .z or .w (and either sign of y).
++   * An output matches when its first two components are one of those x/y
++   * pairs and one of .z/.w is w; each matching component is then rebuilt
++   * from the corrected position the same way. */
++  using ir::ScalarType;
++  auto f = ScalarType::eF32;
++  auto b = ScalarType::eBool;
++
++  std::array<ir::SsaDef, 4u> p = { }, c = { };
++  for (uint32_t i = 0u; i < 4u; i++) {
++    p[i] = builder.add(ir::Op::CompositeExtract(f, position, builder.makeConstant(i)));
++    c[i] = builder.add(ir::Op::CompositeExtract(f, corrected, builder.makeConstant(i)));
++  }
++
++  auto half = builder.makeConstant(0.5f);
++  auto texU  = [&] (const std::array<ir::SsaDef, 4u>& v) {
++    return builder.add(ir::Op::FMul(f, builder.add(ir::Op::FAdd(f, v[0u], v[3u])), half)); };
++  auto texV  = [&] (const std::array<ir::SsaDef, 4u>& v) {
++    return builder.add(ir::Op::FMul(f, builder.add(ir::Op::FSub(f, v[3u], v[1u])), half)); };
++  auto texV2 = [&] (const std::array<ir::SsaDef, 4u>& v) {
++    return builder.add(ir::Op::FMul(f, builder.add(ir::Op::FAdd(f, v[3u], v[1u])), half)); };
++
++  ir::SsaDef pU = texU(p), pV = texV(p), pV2 = texV2(p);
++  ir::SsaDef cU = texU(c), cV = texV(c), cV2 = texV2(c);
++
++  /* |a - b| <= 1e-4 (|w| + 1): the same value computed along another path */
++  auto tol = builder.add(ir::Op::FMul(f, builder.makeConstant(1.0e-4f),
++    builder.add(ir::Op::FAdd(f, builder.add(ir::Op::FAbs(f, p[3u])), builder.makeConstant(1.0f)))));
++  auto near = [&] (ir::SsaDef a, ir::SsaDef v) {
++    return builder.add(ir::Op::FLe(b, builder.add(ir::Op::FAbs(f,
++      builder.add(ir::Op::FSub(f, a, v)))), tol)); };
++  auto band = [&] (ir::SsaDef x, ir::SsaDef y) { return builder.add(ir::Op::BAnd(b, x, y)); };
++  auto bor  = [&] (ir::SsaDef x, ir::SsaDef y) { return builder.add(ir::Op::BOr(b, x, y)); };
++  auto sel  = [&] (ir::SsaDef cond, ir::SsaDef t, ir::SsaDef e) {
++    return builder.add(ir::Op::Select(f, cond, t, e)); };
++
++  for (const auto& v : m_variables) {
++    if (v.semantic.usage != SemanticUsage::eTexCoord)
++      continue;
++
++    if (v.registerType != RegisterType::eOutput)
++      continue;
++
++    if (!v.tempDefs[0u] || !v.tempDefs[1u] || !v.tempDefs[2u] || !v.tempDefs[3u])
++      continue;
++
++    if (v.baseType.getBaseType(0u).getBaseType() != f)
++      continue;
++
++    std::array<ir::SsaDef, 4u> o = { };
++    for (uint32_t i = 0u; i < 4u; i++)
++      o[i] = builder.add(ir::Op::TmpLoad(f, v.tempDefs[i]));
++
++    auto xClip = near(o[0u], p[0u]);
++    auto yClip = near(o[1u], p[1u]);
++    auto xTex  = near(o[0u], pU);
++    auto yTex  = near(o[1u], pV);
++    auto yTex2 = near(o[1u], pV2);
++    auto zW    = near(o[2u], p[3u]);
++    auto wW    = near(o[3u], p[3u]);
++    auto zZ    = near(o[2u], p[2u]);
++
++    auto clip  = band(xClip, yClip);
++    auto tex   = band(xTex, bor(yTex, yTex2));
++    auto match = band(bor(clip, tex), bor(zW, wW));
++
++    std::array<ir::SsaDef, 4u> r = { };
++    r[0u] = sel(match, sel(clip, c[0u], cU), o[0u]);
++    r[1u] = sel(match, sel(clip, c[1u], sel(yTex, cV, cV2)), o[1u]);
++    r[2u] = sel(match, sel(zW, c[3u], sel(band(clip, zZ), c[2u], o[2u])), o[2u]);
++    r[3u] = sel(band(match, wW), c[3u], o[3u]);
++
++    for (uint32_t i = 0u; i < 4u; i++)
++      builder.add(ir::Op::TmpStore(v.tempDefs[i], r[i]));
++  }
++}
++
++
+ void IoMap::emitClipPlaneStore(ir::Builder& builder, uint32_t index, ir::SsaDef value) {
+   dxbc_spv_assert(m_converter.getShaderInfo().getType() == ShaderType::eVertex);
+   dxbc_spv_assert(m_clipDistances);
+diff --git a/subprojects/dxbc-spirv/sm3/sm3_io_map.h b/subprojects/dxbc-spirv/sm3/sm3_io_map.h
+index aca8e96..52fdb82 100644
+--- a/subprojects/dxbc-spirv/sm3/sm3_io_map.h
++++ b/subprojects/dxbc-spirv/sm3/sm3_io_map.h
+@@ -139,6 +139,15 @@ public:
+ 
+   ir::SsaDef getPositionValue(ir::Builder& builder);
+ 
++  /** SiN VR: overwrites the vertex shader's position output temps */
++  void emitPositionStore(ir::Builder& builder, ir::SsaDef value);
++
++  /** SiN VR: a texcoord output holding the clip-space position (refraction
++   *  and other screen-space effects pass it to the pixel shader to sample a
++   *  copy of the frame) gets the corrected position as well. Matched at run
++   *  time on x, y and w, so it does not matter how the shader produced it. */
++  void emitStereoScreenPosFix(ir::Builder& builder, ir::SsaDef position, ir::SsaDef corrected);
++
+   void emitClipPlaneStore(ir::Builder& builder, uint32_t index, ir::SsaDef value);
+ 
+   /** Looks up fixed-function I/O variable location by semantic */

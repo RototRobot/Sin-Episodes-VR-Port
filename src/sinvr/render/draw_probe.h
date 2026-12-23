@@ -75,6 +75,7 @@
 
 #include "../hooks/vtable_hook.h"
 #include "../../common/log.h"
+#include "sps_probe.h"
 
 namespace sinvr {
 
@@ -475,6 +476,8 @@ public:
 	}
 
 	bool CurrentIsUi() const { return m_currentIsUi; }
+	// The material bound last, for the single-pass probe's frame structure.
+	const char* BoundMaterial() const { return m_material; }
 
 	// ---- MATERIALS TO HIDE ------------------------------------------------
 	//
@@ -497,7 +500,8 @@ public:
 		m_hiddenCount = 0;
 		AddHiddenMaterials( csv, false );
 	}
-	void AddHiddenMaterials( const char* csv, bool menuOnly )
+	// `hudOnly`: only while the VR HUD replaces the game's (SetVrHud).
+	void AddHiddenMaterials( const char* csv, bool menuOnly, bool hudOnly = false )
 	{
 		if ( !csv )
 			return;
@@ -526,6 +530,7 @@ public:
 			{
 				m_hiddenDraws[m_hiddenCount] = 0;
 				m_hiddenMenuOnly[m_hiddenCount] = menuOnly;
+				m_hiddenHudOnly[m_hiddenCount] = hudOnly;
 				++m_hiddenCount;
 			}
 		}
@@ -535,20 +540,62 @@ public:
 
 	// Per frame from the render hook: is the loaded map a menu background?
 	void SetBackgroundMap( bool on ) { m_backgroundMap = on; }
+	void SetVrHud( bool on ) { m_vrHud = on; }
+	// The main menu's own room (render/menu_scene.h) replaces the map's planes:
+	// everything the map is built of goes, the character and the dust stay.
+	void SetMenuScene( bool on ) { m_menuScene = on; }
 	const char* HiddenName( int i ) const { return m_hidden[i]; }
 	unsigned int HiddenDraws( int i ) const { return m_hiddenDraws[i]; }
 
 	// Called AFTER the engine's own Bind returns. Before it would be wrong: a
 	// Bind can flush geometry still batched under the PREVIOUS material, and
 	// that must be judged by the previous material's rule, not the new one's.
+	// While set, any material whose name contains this is skipped too -- for
+	// one of OUR draws (the belt grenades' glow), not the game's.
+	// Ending it also forgets a match it made: the "skip" sticks to the bound
+	// material until the next Bind, and with the game's HUD hidden there may be
+	// none before OUR overlays draw -- which then got skipped (the settings
+	// menu went invisible, 2026-12-21).
+	void SetScopedHide( const char* part )
+	{
+		m_scopedHide = part;
+		if ( !part && m_hiddenIndex == kMaxHidden )
+			m_hiddenIndex = -1;
+	}
+	// Our own overlays draw after the scene: nothing the game bound applies.
+	void ForgetBound() { m_hiddenIndex = -1; }
+
 	void NoteBound( const char* name )
 	{
 		m_hiddenIndex = -1;
+		if ( name && m_scopedHide && ContainsNoCase( name, m_scopedHide ) )
+		{
+			m_hiddenIndex = kMaxHidden;
+			return;
+		}
+		if ( name && m_menuScene )
+		{
+			static const char* const parts[] = { "start_menu/", "tools/tools", "engine/writez",
+												 "maps/background", "props_general/nothing" };
+			char n[96];
+			int k = 0;
+			for ( ; name[k] && k < 95; ++k )
+				n[k] = name[k] == '\\' ? '/' : name[k];
+			n[k] = 0;
+			for ( const char* part : parts )
+				if ( ContainsNoCase( n, part ) )
+				{
+					m_hiddenIndex = kMaxHidden;
+					return;
+				}
+		}
 		if ( !name || m_hiddenCount == 0 )
 			return;
 		for ( int i = 0; i < m_hiddenCount; ++i )
 		{
 			if ( m_hiddenMenuOnly[i] && !m_backgroundMap )
+				continue;
+			if ( m_hiddenHudOnly[i] && !m_vrHud )
 				continue;
 			const char* a = name;
 			const char* b = m_hidden[i];
@@ -995,12 +1042,29 @@ private:
 	unsigned int m_orthoCalls = 0;
 	float m_biasStep = 8.0f * kDepthUnit;
 	static constexpr int kMaxHidden = 16;
+	bool m_menuScene = false;
 	char m_hidden[kMaxHidden][64] = {};
-	unsigned int m_hiddenDraws[kMaxHidden] = {};
+	unsigned int m_hiddenDraws[kMaxHidden + 1] = {};   // + the scoped hide
+	const char* m_scopedHide = nullptr;
+	static bool ContainsNoCase( const char* s, const char* part )
+	{
+		for ( ; *s; ++s )
+		{
+			const char* a = s;
+			const char* b = part;
+			while ( *a && *b && ( ( *a | 32 ) == ( *b | 32 ) ) )
+				++a, ++b;
+			if ( !*b )
+				return true;
+		}
+		return false;
+	}
 	int m_hiddenCount = 0;
 	int m_hiddenIndex = -1;    // the bound material's slot in m_hidden, or -1
 	bool m_hiddenMenuOnly[kMaxHidden] = {};
 	bool m_backgroundMap = false;
+	bool m_hiddenHudOnly[kMaxHidden] = {};
+	bool m_vrHud = false;
 
 	MenuMaterialUse m_materials[kMaxMaterials] = {};
 	int m_materialCount = 0;
@@ -1150,9 +1214,16 @@ inline DrawIndexedPrimitiveUPFn g_originalDrawIndexedUP = nullptr;
 // PURELY OBSERVATIONAL. Only target 0 is recorded -- that is the colour buffer
 // the scene lands in, and the extra MRT slots are not what this question is
 // about.
+// The colour target the engine is drawing into right now, by identity only (no
+// reference is held). The body proof draws Blade once per target per eye, so a
+// reflection gets him as well as the main view.
+inline IDirect3DSurface9* g_currentRt0 = nullptr;
+
 inline HRESULT __stdcall Detour_SetRenderTarget( IDirect3DDevice9* device, DWORD index,
 												 IDirect3DSurface9* surface )
 {
+	if ( index == 0 )
+		g_currentRt0 = surface;
 	if ( index == 0 && surface )
 	{
 		D3DSURFACE_DESC d = {};
@@ -1194,6 +1265,8 @@ inline HRESULT __stdcall Detour_DrawPrimitive( IDirect3DDevice9* device, D3DPRIM
 	if ( Probe().SkipDraw() )
 		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawPrim );
+	if ( g_spsTrace.Recording() )
+		g_spsTrace.OnDraw( device, kDrawPrim, (UINT)type, start, count, 0, Probe().BoundMaterial() );
 	DepthGuard guard( device );
 	return g_originalDrawPrim( device, type, start, count );
 }
@@ -1205,6 +1278,9 @@ inline HRESULT __stdcall Detour_DrawIndexedPrimitive( IDirect3DDevice9* device, 
 	if ( Probe().SkipDraw() )
 		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawIndexed );
+	if ( g_spsTrace.Recording() )
+		g_spsTrace.OnDraw( device, kDrawIndexed, (UINT)type, (UINT)baseVertex, startIndex, primCount,
+						   Probe().BoundMaterial() );
 	DepthGuard guard( device );
 	return g_originalDrawIndexed( device, type, baseVertex, minIndex, numVertices,
 								  startIndex, primCount );
@@ -1216,6 +1292,9 @@ inline HRESULT __stdcall Detour_DrawPrimitiveUP( IDirect3DDevice9* device, D3DPR
 	if ( Probe().SkipDraw() )
 		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawPrimUP );
+	if ( g_spsTrace.Recording() )
+		g_spsTrace.OnDraw( device, kDrawPrimUP, (UINT)type, primCount, stride, 0,
+						   Probe().BoundMaterial() );
 	DepthGuard guard( device );
 	return g_originalDrawPrimUP( device, type, primCount, vertices, stride );
 }
@@ -1228,6 +1307,9 @@ inline HRESULT __stdcall Detour_DrawIndexedPrimitiveUP( IDirect3DDevice9* device
 	if ( Probe().SkipDraw() )
 		return D3D_OK;      // a hidden material -- see SetHiddenMaterials
 	Probe().NoteDraw( device, kDrawIndexedUP );
+	if ( g_spsTrace.Recording() )
+		g_spsTrace.OnDraw( device, kDrawIndexedUP, (UINT)type, numVertices, primCount, stride,
+						   Probe().BoundMaterial() );
 	DepthGuard guard( device );
 	return g_originalDrawIndexedUP( device, type, minIndex, numVertices, primCount,
 									indices, indexFormat, vertices, stride );

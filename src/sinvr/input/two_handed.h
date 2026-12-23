@@ -57,6 +57,7 @@
 #include <math.h>
 #include "../sdk/source_interfaces.h"
 #include "../vr/vr_backend.h"
+#include "zone_box.h"
 #include "../../common/log.h"
 
 namespace sinvr {
@@ -70,6 +71,13 @@ struct GripOffsets
 	// How much authority the hand-to-hand line has. See TwoHandedSettings.
 	float blend = 1.0f;
 	bool configured = false;   // false = use the global values
+	bool fromCfg = false;      // set by the player's cfg: beats the pose tool
+	// Measured from the pose tool's support hand on this gun (body_model.h
+	// SupportPalmWorld), in the same weapon-hand frame. Used ahead of the
+	// built-in numbers when present.
+	bool poseValid = false;
+	float poseForward = 0.0f, poseRight = 0.0f, poseUp = 0.0f;
+	bool fromPose = false;     // Grip() result only: these numbers are the pose's
 };
 
 // ---- HOW THE OFF HAND TAKES HOLD -------------------------------------------
@@ -164,6 +172,25 @@ struct TwoHandedSettings
 	// Anything between is a weighted average of the two forward vectors, which
 	// is the right shape for a weapon gripped somewhere in between.
 	float blend = 1.0f;
+
+	// Take the foregrip from the pose tool's support hand (`support` in
+	// sinvr_grips.ini) instead of the built-in numbers, measuring off hand
+	// PALM to support PALM. A per-weapon cfg foregrip still wins.
+	bool fromPose = true;          // two_handed_grip_from_pose
+
+	// ---- THREE-POINT AIMING: the stock on the shoulder ----------------------
+	//
+	// Requested 2026-12-21. Two hands steady a gun; a stock in the shoulder
+	// steadies it a great deal more, because the shoulder barely moves. So for
+	// the scattergun and the assault rifle, while held two-handed, bringing the
+	// gun hand back to the shoulder hands the aim to the line from the SHOULDER
+	// to the front hand. The shoulder is estimated from the body (body_yaw.h),
+	// on the gun hand's side; it eases in as the gun hand comes within
+	// `stockReach` of it, so there is no jump when the gun is shouldered.
+	bool shoulderStock = false;    // three_point_aim (off by default)
+	float stockDown = 8.0f;        // three_point_shoulder_down: below the eyes
+	float stockOut = 2.6f;         // three_point_shoulder_out: to the gun side
+	float stockReach = 11.0f;     // three_point_reach: gun hand to shoulder, full effect
 };
 
 class TwoHanded
@@ -180,7 +207,7 @@ public:
 	// Per-weapon foregrip, from config at startup. Same keying as the viewmodel
 	// offsets so one weapon means one name everywhere.
 	void SetModelGrip( const char* key, float fwd, float right, float up,
-					  float blend )
+					  float blend, bool fromCfg = false )
 	{
 		const int i = FindOrAdd( key );
 		if ( i < 0 )
@@ -190,7 +217,53 @@ public:
 		m_models[i].up = up;
 		m_models[i].blend = blend;
 		m_models[i].configured = true;
+		m_models[i].fromCfg = fromCfg;
 	}
+
+	// The support palm as the pose tool puts it on the gun, measured in the
+	// weapon hand's frame by the gun draw while one-handed. Smoothed, because
+	// the gun as drawn trails the controller by a frame when it moves fast;
+	// the true offset is a constant.
+	void SetPoseGrip( const char* key, float fwd, float right, float up )
+	{
+		const int i = FindOrAdd( key );
+		if ( i < 0 )
+			return;
+		GripOffsets& m = m_models[i];
+		if ( !m.poseValid )
+		{
+			m.poseForward = fwd;
+			m.poseRight = right;
+			m.poseUp = up;
+			m.poseValid = true;
+			Log( "grip: %s foregrip from the pose tool's support hand -- fwd=%.1f right=%.1f "
+				 "up=%.1f in the gun hand's frame%s (the built-in point was fwd=%.1f right=%.1f "
+				 "up=%.1f)",
+				 key, fwd, right, up,
+				 m.fromCfg ? " -- NOT USED, the cfg sets this gun's foregrip"
+				 : m_settings.fromPose ? "" : " -- not used, two_handed_grip_from_pose = 0",
+				 m.forward, m.right, m.up );
+			return;
+		}
+		const float k = 0.1f;
+		m.poseForward += ( fwd - m.poseForward ) * k;
+		m.poseRight += ( right - m.poseRight ) * k;
+		m.poseUp += ( up - m.poseUp ) * k;
+	}
+
+	// Blade's off palm in the off controller's frame (forward, right, up), as
+	// the body places the hand. With a pose foregrip the grab compares palm to
+	// palm, so where the hand model sits on the controller cannot skew it.
+	void SetOffPalm( float fwd, float right, float up )
+	{
+		m_offPalm = Vector{ fwd, right, up };
+		m_offPalmValid = true;
+	}
+
+	// The off grip press this frame took or released the foregrip. Nothing
+	// else may use the same press -- releasing the rifle's foregrip next to its
+	// magazine used to pull the magazine out too.
+	bool PressConsumed() const { return m_pressConsumed; }
 
 	// Whether the player is actually holding a weapon. Pushed in rather than
 	// derived from the model key: the key needs IVModelInfo to have resolved a
@@ -209,6 +282,9 @@ public:
 		if ( m_current >= 0 && _stricmp( m_models[m_current].key, key ) == 0 )
 			return;
 		m_current = FindOrAdd( key );
+		// The guns with a stock: the scattergun and the assault rifle.
+		m_stockWeapon = strstr( key, "scattergun" ) != nullptr ||
+						strstr( key, "assault_rifle" ) != nullptr;
 		if ( m_current >= 0 && m_settings.enabled )
 		{
 			const GripOffsets g = Grip();
@@ -226,6 +302,7 @@ public:
 	{
 		m_engaged = false;
 		m_haveGrip = false;
+		m_pressConsumed = false;
 
 		if ( !m_settings.enabled && !m_settings.debug )
 			return;
@@ -284,10 +361,31 @@ public:
 					   + rightAxis.z * g.right + upAxis.z * g.up;
 		m_haveGrip = true;
 
-		const float dx = off.position.x - m_gripRoom.x;
-		const float dy = off.position.y - m_gripRoom.y;
-		const float dz = off.position.z - m_gripRoom.z;
+		// Palm to palm when the foregrip is the pose tool's support palm; the
+		// controller itself against the hand-tuned points, as they were measured.
+		Vector offAt = off.position;
+		m_palmMeasured = g.fromPose && m_offPalmValid;
+		if ( m_palmMeasured )
+		{
+			Vector of, orr, ou;
+			Basis( off.angles, of, orr, ou );
+			offAt.x += of.x * m_offPalm.x + orr.x * m_offPalm.y + ou.x * m_offPalm.z;
+			offAt.y += of.y * m_offPalm.x + orr.y * m_offPalm.y + ou.y * m_offPalm.z;
+			offAt.z += of.z * m_offPalm.x + orr.z * m_offPalm.y + ou.z * m_offPalm.z;
+		}
+		const float dx = offAt.x - m_gripRoom.x;
+		const float dy = offAt.y - m_gripRoom.y;
+		const float dz = offAt.z - m_gripRoom.z;
 		m_distance = sqrtf( dx * dx + dy * dy + dz * dz );
+		// Where the off hand is in the gun hand's frame, for the press report.
+		{
+			const float rx = offAt.x - weapon.position.x, ry = offAt.y - weapon.position.y,
+						rz = offAt.z - weapon.position.z;
+			m_offLocal = Vector{ rx * fwdAxis.x + ry * fwdAxis.y + rz * fwdAxis.z,
+								 rx * rightAxis.x + ry * rightAxis.y + rz * rightAxis.z,
+								 rx * upAxis.x + ry * upAxis.y + rz * upAxis.z };
+		}
+		const bool latchedBefore = m_latched;
 
 		// Hysteresis: harder to reach than to keep. Without it the boundary
 		// flickers the grip on and off several times a second, and since the
@@ -328,7 +426,11 @@ public:
 				if ( m_latched )
 					m_latched = gripHeld;                 // the button, and only it
 				else
+				{
 					m_latched = gripHeld && ( m_distance <= m_settings.radius );
+					if ( gripPressed && !m_latched )
+						NearMiss( g );
+				}
 				nowEngaged = m_latched;
 				break;
 
@@ -339,10 +441,8 @@ public:
 						m_latched = false;                // the button, and only it
 					else if ( m_distance <= m_settings.radius )
 						m_latched = true;
-					else if ( m_settings.debug )
-						Log( "grip: toggle pressed %.1fu from the foregrip -- too "
-							 "far to take hold (needs %.1f)",
-							 m_distance, m_settings.radius );
+					else
+						NearMiss( g );
 				}
 				nowEngaged = m_latched;
 				break;
@@ -352,6 +452,16 @@ public:
 				m_latched = false;
 				nowEngaged = inReach;
 				break;
+		}
+		if ( gripPressed && m_latched != latchedBefore )
+		{
+			m_pressConsumed = true;
+			if ( m_latched )
+			{
+				++m_pressGrabs;
+				m_lastGrab = m_offLocal;
+				m_lastGrabDist = m_distance;
+			}
 		}
 
 		// ---- the blend ------------------------------------------------------
@@ -365,11 +475,55 @@ public:
 		const float bz = off.position.z - weapon.position.z;
 		const float len = sqrtf( bx * bx + by * by + bz * bz );
 
-		if ( nowEngaged && len > 1.0f )
+		// Three-point: with the gun hand at the shoulder, aim from the shoulder.
+		float ax = bx, ay = by, az = bz, alen = len;
+		m_stockWeight = 0.0f;
+		if ( nowEngaged && m_settings.shoulderStock && m_stockWeapon )
+		{
+			Vector eye = vr.Hmd().position;
+			float yaw = vr.Hmd().angles.y;
+			const BodyFrameState& bf = BodyFrameNow();
+			if ( bf.valid )
+			{
+				eye = bf.origin;
+				yaw = bf.yaw;
+			}
+			const float yr = yaw * 0.01745329252f;
+			// Source's right at this yaw; the gun hand's side.
+			const float side = vr.IsLeftHanded() ? -1.0f : 1.0f;
+			const Vector sh = { eye.x + sinf( yr ) * m_settings.stockOut * side,
+								eye.y - cosf( yr ) * m_settings.stockOut * side,
+								eye.z - m_settings.stockDown };
+			m_shoulderRoom = sh;
+			const float hx = weapon.position.x - sh.x, hy = weapon.position.y - sh.y,
+						hz = weapon.position.z - sh.z;
+			const float hd = sqrtf( hx * hx + hy * hy + hz * hz );
+			m_stockDistance = hd;
+			// Full at stockReach, fading out over the next 6 units.
+			float w = ( m_settings.stockReach + 6.0f - hd ) / 6.0f;
+			w = w < 0.0f ? 0.0f : ( w > 1.0f ? 1.0f : w );
+			w = w * w * ( 3.0f - 2.0f * w );
+			const float sx = off.position.x - sh.x, sy = off.position.y - sh.y,
+						sz = off.position.z - sh.z;
+			const float sl = sqrtf( sx * sx + sy * sy + sz * sz );
+			if ( w > 0.0f && sl > 4.0f && len > 1.0f )
+			{
+				ax = bx / len * ( 1.0f - w ) + sx / sl * w;
+				ay = by / len * ( 1.0f - w ) + sy / sl * w;
+				az = bz / len * ( 1.0f - w ) + sz / sl * w;
+				alen = sqrtf( ax * ax + ay * ay + az * az );
+				m_stockWeight = w;
+				if ( w > 0.99f && !m_wasStocked )
+					++m_stockUses;
+			}
+			m_wasStocked = w > 0.99f;
+		}
+
+		if ( nowEngaged && len > 1.0f && alen > 1e-4f )
 		{
 			// Source's convention: pitch is positive DOWNWARDS.
-			m_blend.x = -asinf( bz / len ) * 57.2957795130823f;
-			m_blend.y = atan2f( by, bx ) * 57.2957795130823f;
+			m_blend.x = -asinf( az / alen ) * 57.2957795130823f;
+			m_blend.y = atan2f( ay, ax ) * 57.2957795130823f;
 			m_blend.z = 0.0f;   // roll comes from the wrist, not from a line
 			m_engaged = true;
 		}
@@ -438,10 +592,22 @@ public:
 				 : "UNARMED -- grip cannot engage",
 			 m_distance, m_settings.radius, m_settings.releaseRadius,
 			 g.forward, g.right, g.up, g.blend,
-			 ( m_current >= 0 && m_models[m_current].configured )
-				 ? "" : " (global)",
+			 g.fromPose ? " (pose tool, palm to palm)"
+			 : g.fromCfg ? " (cfg)"
+			 : g.configured ? " (built-in)" : " (global)",
 			 m_engagements );
+		if ( m_pressGrabs || m_nearMisses )
+			Log( "grip: %u grab(s), %u near miss(es) | last grab %.1fu from the foregrip with the "
+				 "hand at fwd=%.1f right=%.1f up=%.1f", m_pressGrabs, m_nearMisses,
+				 m_lastGrabDist, m_lastGrab.x, m_lastGrab.y, m_lastGrab.z );
+		if ( m_settings.shoulderStock )
+			Log( "grip: three-point aiming ON for the scattergun and rifle | %s | gun hand "
+				 "%.1fu from the shoulder (full at %.1f) | shouldered %u time(s)",
+				 m_stockWeapon ? ( m_stockWeight > 0.0f ? "ON THE SHOULDER" : "off the shoulder" )
+							   : "not a stocked gun",
+				 m_stockDistance, m_settings.stockReach, m_stockUses );
 	}
+	float StockWeight() const { return m_stockWeight; }
 
 private:
 	// Source's AngleVectors, sign conventions and all: pitch positive downwards,
@@ -464,8 +630,34 @@ private:
 					 cr * cp };
 	}
 
+	// A press that came close but not close enough -- logged always, because
+	// it is the measurement that says whether the grab point is in the right
+	// place: where the hand actually was, in the gun hand's frame. Presses far
+	// away are some other use of the off grip (pouch, belt, +use) and ignored.
+	void NearMiss( const GripOffsets& g )
+	{
+		if ( m_distance > m_settings.radius * 2.5f )
+			return;
+		++m_nearMisses;
+		Log( "grip: off grip pressed %.1fu from the foregrip (grabs within %.1f) -- %s at "
+			 "fwd=%.1f right=%.1f up=%.1f, foregrip at fwd=%.1f right=%.1f up=%.1f (%s)",
+			 m_distance, m_settings.radius, m_palmMeasured ? "palm" : "controller",
+			 m_offLocal.x, m_offLocal.y, m_offLocal.z, g.forward, g.right, g.up,
+			 g.fromPose ? "pose tool" : g.fromCfg ? "cfg" : g.configured ? "built-in" : "global" );
+	}
+
 	GripOffsets Grip() const
 	{
+		if ( m_current >= 0 && m_models[m_current].poseValid && m_settings.fromPose &&
+			 !m_models[m_current].fromCfg )
+		{
+			GripOffsets out = m_models[m_current];
+			out.forward = out.poseForward;
+			out.right = out.poseRight;
+			out.up = out.poseUp;
+			out.fromPose = true;
+			return out;
+		}
 		if ( m_current >= 0 && m_models[m_current].configured )
 			return m_models[m_current];
 		GripOffsets out;
@@ -508,6 +700,21 @@ private:
 	QAngle m_blend = { 0.0f, 0.0f, 0.0f };
 	float m_distance = 0.0f;
 	unsigned int m_engagements = 0;
+	bool m_pressConsumed = false;
+	bool m_palmMeasured = false;
+	Vector m_offPalm = { 0.0f, 0.0f, 0.0f };
+	bool m_offPalmValid = false;
+	Vector m_offLocal = { 0.0f, 0.0f, 0.0f };
+	unsigned int m_pressGrabs = 0;
+	unsigned int m_nearMisses = 0;
+	Vector m_lastGrab = { 0.0f, 0.0f, 0.0f };
+	float m_lastGrabDist = 0.0f;
+	bool m_stockWeapon = false;
+	float m_stockWeight = 0.0f;
+	float m_stockDistance = 0.0f;
+	bool m_wasStocked = false;
+	unsigned int m_stockUses = 0;
+	Vector m_shoulderRoom = { 0.0f, 0.0f, 0.0f };
 };
 
 } // namespace sinvr

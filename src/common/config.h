@@ -35,7 +35,7 @@ public:
 			"controller_snap_turn", "controller_snap_degrees",
 			"turn_stick_crouch", "turn_stick_grenade", "turn_stick_threshold", "off_hand_grenade",
 			"menu_double_click", "menu_double_click_ms",
-			"use_trace", "use_aim_head", "use_aim_tail",
+			"use_trace", "use_from_hand", "use_aim_head", "use_aim_tail",
 			"matsys_vtable_dump", "hud_material_trace",
 			"controller_smooth_turn_speed", "movement_direction", "left_handed",
 			"swap_thumbsticks",
@@ -51,6 +51,8 @@ public:
 			"menu_anchor_yaw", "menu_anchor_height", "menu_world_panel",
 			"menu_panel_width", "menu_panel_billboard", "menu_panel_align_scene",
 			"menu_panel_repin_ms",
+			"menu_modern", "menu_character_distance", "menu_eye_height",
+			"menu_buttons_distance", "menu_pause_dim",
 			"menu_panel_pitch", "menu_panel_roll", "menu_panel_adjust",
 			"menu_depth_scale", "menu_depth_step", "menu_draw_probe", "menu_depth_fix", "menu_depth_bias",
 			"menu_pointer_screen_marker",
@@ -58,18 +60,25 @@ public:
 			"menu_pointer_debug",
 			"view_bind_force_retries", "vr_pause_submit_on_standby", "vr_submit_guard",
 			"vr_submit_check_gpu", "vr_fault_freeze_exit",
+			"vr_runtime", "xr_runtime_json",
+			"input_device", "gamepad_crouch_toggle", "gamepad_zoom_toggle", "gamepad_aim_eye", "gamepad_animations", "gamepad_deadzone", "gamepad_rumble", "gamepad_gun_forward", "gamepad_gun_side", "gamepad_gun_down",
+			"gamepad_a", "gamepad_b", "gamepad_x", "gamepad_y", "gamepad_lb", "gamepad_rb", "gamepad_lt", "gamepad_rt",
+			"gamepad_ls", "gamepad_rs", "gamepad_up", "gamepad_down", "gamepad_left", "gamepad_right", "gamepad_back", "gamepad_start",
 			"use_tap", "use_hold_ms", "hide_materials", "menu_hide_materials",
-			"stereo_clear_each_eye",
+			"stereo_clear_each_eye", "body_proof", "body_hand_forward", "body_hand_right",
+			"body_hand_up", "body_hand_pitch", "body_hand_yaw", "body_hand_roll",
+			"body_arm_ik", "body_shoulder_down", "body_shoulder_out", "body_shoulder_back", "body_wrist_max", "body_wrist_max_off", "body_fingers", "body_gun_lengths", "body_reweighted",
 			"haptics", "haptics_strength", "haptics_fire", "haptics_damage",
 			"haptics_feedback", "comfort_vignette", "comfort_vignette_strength",
 			"comfort_vignette_on_turn",
-			"eye_adjust_enabled", "left_eye_offset_x", "left_eye_offset_y",
+			"eye_adjust_enabled", "vr_near_clip", "left_eye_offset_x", "left_eye_offset_y",
 			"right_eye_offset_x", "right_eye_offset_y",
 			"hud_convergence", "freeze_time_across_eyes",
 			"hud_anchor", "hud_anchor_forward", "hud_anchor_right", "hud_anchor_up",
 			"hud_anchor_invert_x", "hud_anchor_invert_y", "hud_anchor_clamp",
 			"hud_anchor_follow_yaw",
-			"hud_anchor_scale",
+			"hud_anchor_scale", "hud_anchor_depth", "hud_hint_size",
+			"hud_radio_size", "hud_radio_left", "hud_radio_up",
 			"hud_shift_skip_in_menus", "trace_eye_passes", "relax_frustum_culling",
 			"relax_cull_frustum", "relax_cull_area", "relax_cull_pvs",
 			"relax_cull_occlusion",
@@ -86,6 +95,27 @@ public:
 			"arcade_reload_dwell", "arcade_reload_max_speed",
 			"arcade_reload_rearm_above", "arcade_reload_cooldown",
 			"arcade_reload_hold_seconds",
+			"turn_stick_zoom", "grip_grenade_delay", "weapon_wheel",
+			"vr_menu_distance", "vr_menu_width", "vr_menu_pitch", "vr_menu_advanced",
+			"vr_menu_opacity", "holster_show_pistol", "body_show", "body_legs_walk", "body_legs_run_speed", "body_legs_rate_max", "body_lean_step", "body_lean_max", "body_lean_back", "body_yaw_tracking",
+			"body_twist_max", "body_turn_seconds", "body_turn_hands", "body_neck_back",
+			"body_neck_down", "recenter_on_headset_on", "recenter_on_first_level",
+			"hud_mode", "hud_ammo_forward", "hud_ammo_up", "hud_ammo_out", "hud_ammo_size",
+			"hud_ammo_show_angle", "grenade_toss_speed", "hud_wrist_forward", "hud_wrist_up",
+			"hud_wrist_out", "hud_wrist_size", "hud_wrist_show_angle", "hud_wrist_tilt",
+			"hud_panel_routing", "hud_caption_down", "hud_caption_size", "hud_caption_distance",
+			"hud_caption_width", "hud_hint_above",
+			"image_adjust", "image_brightness", "image_contrast", "image_gamma",
+			"image_saturation", "image_sharpen", "image_fake_hdr", "red_dot", "red_dot_size",
+			"red_dot_brightness", "scope", "scope_magnification", "scope_resolution", "scope_rate", "three_point_aim",
+			"three_point_shoulder_down", "three_point_shoulder_out", "three_point_reach",
+			"manual_grenades", "grenade_belt_up", "grenade_belt_forward", "grenade_belt_side",
+			"grenade_belt_rotation", "grenade_belt_curve", "grenade_press_seconds",
+			"grenade_grab_radius", "grenade_hand_aim", "grenade_hand_pitch",
+			"manual_reload", "manual_reload_pouch_forward", "manual_reload_pouch_side",
+			"manual_reload_pouch_up", "manual_reload_pouch_size_forward",
+			"manual_reload_pouch_size_side", "manual_reload_pouch_size_up",
+			"manual_reload_seat_radius",
 			"physical_crouch", "physical_crouch_debug", "physical_crouch_trigger",
 			"physical_crouch_release", "physical_crouch_compensate",
 			"swim_pitch",
@@ -99,6 +129,7 @@ public:
 			"two_handed", "two_handed_mode", "two_handed_debug", "two_handed_radius",
 			"two_handed_release_radius", "two_handed_grip_forward",
 			"two_handed_grip_right", "two_handed_grip_up", "two_handed_blend",
+			"two_handed_grip_from_pose",
 			"zone_melee_forward", "zone_melee_lateral", "zone_melee_up",
 			"zone_melee_size_forward", "zone_melee_size_lateral",
 			"zone_melee_size_up", "zone_reload_forward", "zone_reload_lateral",
@@ -135,7 +166,9 @@ public:
 			"vr_allow_oversize_window",
 			"vr_desktop_window_fit", "vr_desktop_window_height",
 			"vr_desktop_window_hide", "vr_game_window_centred",
-			"dxvk_sample_rate_shading", "dxvk_anisotropy", "vgui_cursor", "log_interfaces", "server_movement", "server_movement_slot",
+			"perf_profile", "perf_profile_seconds", "sps_probe",
+			"single_pass", "single_pass_sky_scale",
+			"dxvk_sample_rate_shading", "dxvk_alpha_to_coverage", "dxvk_anisotropy", "vgui_cursor", "log_interfaces", "server_movement", "server_movement_slot",
 			"sixdof_body", "sixdof_deadzone", "sixdof_rate", "sixdof_max_step",
 			"sixdof_chase", "sixdof_settle", "sixdof_forward_ratio", "sixdof_lean_tilt",
 			"sixdof_ramp", "shot_probe", "shot_from_gun",
@@ -445,6 +478,18 @@ public:
 	{
 		const char* v = GetString( key, nullptr );
 		return v ? (float)atof( v ) : fallback;
+	}
+
+	// Change a value in memory (the VR settings menu); WriteKeys saves it.
+	void Set( const char* key, const char* value )
+	{
+		for ( auto& e : m_entries )
+			if ( _stricmp( e.first.c_str(), key ) == 0 )
+			{
+				e.second = value;
+				return;
+			}
+		m_entries.emplace_back( key, value );
 	}
 
 	bool GetBool( const char* key, bool fallback ) const
@@ -799,6 +844,26 @@ private:
 			"# where you click cannot drift apart. 0 restores the flat overlay.\n"
 			"menu_world_panel = 1\n"
 			"\n"
+			"# --- the rebuilt main menu and pause menu ---\n"
+			"#\n"
+			"# 1: the main menu is a room -- a curved wall round you, the\n"
+			"# character life size on a platform, and one column of buttons. The\n"
+			"# pause menu is the same buttons over a dimmed level. 0: the game's\n"
+			"# own menu, as before.\n"
+			"menu_modern = 1\n"
+			"\n"
+			"# How far the character stands from you, and how high your eyes are\n"
+			"# above the room's floor when you recentre. Units; 39 to a metre.\n"
+			"menu_character_distance = 105.0\n"
+			"menu_eye_height = 64.0\n"
+			"\n"
+			"# How far away the buttons are. Units. They keep their real size, so\n"
+			"# nearer is bigger.\n"
+			"menu_buttons_distance = 80.0\n"
+			"\n"
+			"# How far the level darkens behind the pause menu, 0 to 1.\n"
+			"menu_pause_dim = 0.55\n"
+			"\n"
 			"# How wide the quad is, in Source units. The height follows the menu's\n"
 			"# own shape so nothing is stretched. Bigger is easier to read and needs\n"
 			"# more head movement to take in.\n"
@@ -1057,6 +1122,9 @@ private:
 			"# Every change is logged with the exact cfg lines to paste below,\n"
 			"# so a tuning session ends with numbers you can keep.\n"
 			"eye_adjust_enabled = 0\n"
+			"# Nearest distance drawn, in game units (the game's own is 7, ~13 cm,\n"
+			"# which cuts through your chest looking down and a gun held close).\n"
+			"vr_near_clip = 2\n"
 			"\n"
 			"# Per-eye frustum nudge in tangent units (~0.01 is half a degree).\n"
 			"left_eye_offset_x = 0.0\n"
@@ -1125,6 +1193,9 @@ private:
 			"# so anything meant to cover the whole screen -- a damage flash, a fade --\n"
 			"# shrinks with it. Menus are already excluded via hud_shift_skip_in_menus.\n"
 			"hud_anchor_scale = 1.0\n"
+			"# How far away the anchored HUD looks (units); nearer than the gun stops it\n"
+			"# splitting in two when drawn over it. 0 = the anchor's own distance.\n"
+			"hud_anchor_depth = 28\n"
 			"\n"
 			"# Leave interactive UI (pause menu, save, options) unshifted. The\n"
 			"# convergence shift moves where those windows draw, but not the mouse\n"
@@ -1330,6 +1401,52 @@ private:
 			"# the first eye left there: a misplaced slice of the scene.\n"
 			"stereo_clear_each_eye = 1\n"
 			"\n"
+			"# Blade's hands and arms on your controllers. 2 = on, 0 = off (the gun\n"
+			"# floats, and manual reloading is off too). body_show says how much of\n"
+			"# him you see. Needs the game's \"loose\" Steam branch. (1 is a leftover\n"
+			"# test: the whole of Blade standing in front of you.)\n"
+			"body_proof = 2\n"
+			"\n"
+			"# With body_proof = 2, where Blade's off hand sits on the controller.\n"
+			"# The wrist's offset from the controller's tracked centre, in units\n"
+			"# (forward, right, up, in the controller's own frame)...\n"
+			"body_hand_forward = -5.0\n"
+			"body_hand_right = 0.0\n"
+			"body_hand_up = -1.0\n"
+			"# ...and a rotation of the hand on the controller, in degrees.\n"
+			"body_hand_pitch = 0.0\n"
+			"body_hand_yaw = 0.0\n"
+			"body_hand_roll = 0.0\n"
+			"\n"
+			"# Arm IK: the elbow is solved from an estimated shoulder, so turning the\n"
+			"# wrist no longer swings the whole forearm. 0 = forearm rigid with the\n"
+			"# hand. The shoulder estimate, in units from your eyes:\n"
+			"body_arm_ik = 1\n"
+			"body_shoulder_down = 9.0\n"
+			"body_shoulder_out = 8.6\n"
+			"body_shoulder_back = 1.5\n"
+			"# How far the GUN hand's wrist may bend, degrees. Past it the forearm stays nearer\n"
+			"# the hand's line and the elbow moves instead -- a big wrist bend drags\n"
+			"# the glove's cuff and the back of the hand out of the posed shape.\n"
+			"# 180 = no limit.\n"
+			"body_wrist_max = 45\n"
+			"# The off hand holds no gun, so it gets a real wrist.\n"
+			"body_wrist_max_off = 70\n"
+			"\n"
+			"# Blade's fingers curl with yours (SteamVR's hand skeleton: real fingers\n"
+			"# on Index controllers, touch sensors on Quest, grip and trigger on wands).\n"
+			"body_fingers = 1\n"
+			"\n"
+			"# The gun hand copies the game's own hand on the gun. 1 = with the game's\n"
+			"# finger joint positions (knuckles where the animator put them on the grip,\n"
+			"# hand slightly bigger); 0 = Blade's own finger lengths.\n"
+			"body_gun_lengths = 1\n"
+			"\n"
+			"# Draw the reweighted Blade (SE1\\models\\sinvr\\blade_vr.mdl, made from your own\n"
+			"# blade.mdl by sinvr_launcher.exe) whose finger joints blend\n"
+			"# instead of tearing. 0 = Blade's original weights. Ignored if not made yet.\n"
+			"body_reweighted = 1\n"
+			"\n"
 			"# --- the USE button ---\n"
 			"#\n"
 			"# Tell a CLICK of Use from a HOLD before sending anything. A click is\n"
@@ -1368,6 +1485,67 @@ private:
 			"# your hand, a menu button clicked.\n"
 			"haptics_feedback = 1\n"
 			"\n"
+			"# --- GAMEPAD ---\n"
+			"#\n"
+			"# The game can be played with an Xbox-style gamepad instead of motion\n"
+			"# controllers. You aim by looking: the gun is held in front of you and\n"
+			"# points at what you look at. PlayStation and other pads work through\n"
+			"# Steam Input.\n"
+			"#   auto     whichever you used last (motion controllers to begin with)\n"
+			"#   motion   never the gamepad\n"
+			"#   gamepad  always the gamepad, while one is connected\n"
+			"input_device = auto\n"
+			"\n"
+			"# What each button does in the game: jump, melee, reload, use, grenade,\n"
+			"# attack, attack2, crouch, zoom, inspect, pistol, rifle, shotgun, next,\n"
+			"# prev, radio, flashlight, select, menu or none. lb rb = shoulder\n"
+			"# buttons, lt rt = triggers, ls rs = stick clicks.\n"
+			"#   zoom     brings the gun's sights up to your eye\n"
+			"#   inspect  holds the gun up to show the ammo display; reload then takes\n"
+			"#            the magazine out to look at, and puts it back\n"
+			"#   select   twice quickly: the VR settings. Held: recentre\n"
+			"# In menus: look at an entry or step with the stick or d-pad, A picks,\n"
+			"# B goes back.\n"
+			"gamepad_a = jump\n"
+			"gamepad_b = crouch\n"
+			"gamepad_x = use\n"
+			"gamepad_y = reload\n"
+			"gamepad_lb = grenade\n"
+			"gamepad_rb = attack2\n"
+			"gamepad_lt = zoom\n"
+			"gamepad_rt = attack\n"
+			"gamepad_ls = inspect\n"
+			"gamepad_rs = melee\n"
+			"gamepad_up = pistol\n"
+			"gamepad_down = none\n"
+			"gamepad_left = rifle\n"
+			"gamepad_right = shotgun\n"
+			"gamepad_back = select\n"
+			"gamepad_start = menu\n"
+			"\n"
+			"# 1 = press once for on, again for off. 0 = hold.\n"
+			"gamepad_crouch_toggle = 1\n"
+			"gamepad_zoom_toggle = 0\n"
+			"\n"
+			"# The eye the sights are held up to: auto (your gun hand's side), left\n"
+			"# or right.\n"
+			"gamepad_aim_eye = auto\n"
+			"\n"
+			"# 1 plays the game's own reload and melee animations on a gamepad.\n"
+			"gamepad_animations = 1\n"
+			"\n"
+			"# How far the sticks move before they count, 0 to 0.9.\n"
+			"gamepad_deadzone = 0.24\n"
+			"\n"
+			"# Vibration strength, 0 to 1. haptics = 0 turns it off as well.\n"
+			"gamepad_rumble = 1.0\n"
+			"\n"
+			"# Where the gun is held, from your eyes: forward, to the side of your\n"
+			"# gun hand, and down, in inches.\n"
+			"gamepad_gun_forward = 13.0\n"
+			"gamepad_gun_side = 5.5\n"
+			"gamepad_gun_down = 8.0\n"
+			"\n"
 			"# --- COMFORT VIGNETTE ---\n"
 			"#\n"
 			"# Darkens the edges of your view while the thumbstick moves you, which\n"
@@ -1382,6 +1560,22 @@ private:
 			"# Close the vignette for smooth turning as well. Snap turning never\n"
 			"# triggers it.\n"
 			"comfort_vignette_on_turn = 1\n"
+			"\n"
+			"# --- VR RUNTIME ---\n"
+			"#\n"
+			"# How the mod reaches the headset. Needs a game restart.\n"
+			"#   openvr  through SteamVR's own interface.\n"
+			"#   openxr  through the OpenXR runtime Windows has registered for\n"
+			"#           32-bit programs (SteamVR has one; so can other headset\n"
+			"#           software), or Virtual Desktop's if none is. Falls back to\n"
+			"#           openvr if it cannot start; sinvr.log says why.\n"
+			"#   auto    openxr when that runtime is something other than SteamVR,\n"
+			"#           otherwise openvr.\n"
+			"vr_runtime = openvr\n"
+			"\n"
+			"# OpenXR only: full path of a runtime's 32-bit .json file, to use that\n"
+			"# one instead of the registered one. auto = the registered one.\n"
+			"xr_runtime_json = auto\n"
 			"\n"
 			"# --- if the game CRASHES or the headset FREEZES ---\n"
 			"#\n"
@@ -1577,6 +1771,12 @@ private:
 			"# locked once this way, and the retry worked, so what is wanted is the\n"
 			"# state on the attempt that FAILS. Logs per press, not per frame.\n"
 			"use_trace = 0\n"
+			"\n"
+			"# Use and carrying follow the OFF hand, the one with the Use button:\n"
+			"# Use takes what that hand points at or touches, and a carried object\n"
+			"# follows it instead of the gun. If there is nothing usable there, Use\n"
+			"# looks along your gaze as before. 0 = gaze only.\n"
+			"use_from_hand = 1\n"
 			"\n"
 			"# Resolve Use along your GAZE instead of along the gun.\n"
 			"#\n"
@@ -2006,6 +2206,216 @@ private:
 			"# frame can be missed entirely.\n"
 			"arcade_reload_hold_seconds = 0.12\n"
 			"\n"
+			"# ---- CONTROLS (2026-12-20 layout) -----------------------------------\n"
+			"#\n"
+			"# By role, so it mirrors with left_handed:\n"
+			"#   gun hand  trigger fire, grip + trigger alt fire, grip held alone a\n"
+			"#             grenade (let go to throw), upper button (B/Y) reload\n"
+			"#   off hand  grip: magazine at the hip / foregrip / use; grip double\n"
+			"#             click (hold the second): police radio; upper button\n"
+			"#             held: weapon wheel (point at a gun, let go to switch)\n"
+			"#   lower buttons (A/X) jump\n"
+			"#   move stick click recentres (double: VR menu); turn stick down\n"
+			"#   crouches, click = flashlight (double: pause menu)\n"
+			"# Push UP on the turn stick to send the game's zoom (held). Off by\n"
+			"# default: in VR the rifle's scope works instead, and the game's zoom\n"
+			"# only swings the pistol across. 0 frees it for turn_stick_grenade.\n"
+			"turn_stick_zoom = 0\n"
+			"# Seconds the gun-hand grip is held alone before a grenade starts;\n"
+			"# squeeze the trigger inside it for alt fire instead.\n"
+			"grip_grenade_delay = 0.3\n"
+			"# The weapon wheel on the off hand's upper button. 0 turns it off.\n"
+			"weapon_wheel = 1\n"
+			"\n"
+			"# ---- VR SETTINGS MENU ----------------------------------------------\n"
+			"#\n"
+			"# Double-click the move stick in a level to open it; click it again\n"
+			"# to close. Point with the gun hand, trigger to click. Everything in\n"
+			"# it is saved to this file as you change it.\n"
+			"# Units to the panel (40 is about a metre), its width in degrees, and\n"
+			"# its height in degrees above eye level (negative is below).\n"
+			"vr_menu_distance = 40\n"
+			"vr_menu_width = 40\n"
+			"vr_menu_pitch = -8\n"
+			"# Show the tuning settings in the menu too.\n"
+			"vr_menu_advanced = 0\n"
+			"# The panel's opacity: 1 is solid.\n"
+			"vr_menu_opacity = 1\n"
+			"# Show the pistol in its hip holster while another weapon is in\n"
+			"# hand (VR hands, body_proof = 2).\n"
+			"holster_show_pistol = 1\n"
+			"\n"
+			"# ---- IMAGE ---------------------------------------------------------\n"
+			"#\n"
+			"# Applied to each eye's picture, under the mod's own overlays. Easiest\n"
+			"# to set live on the VR menu's Image page. At these defaults the pass\n"
+			"# is skipped entirely.\n"
+			"image_adjust = 1\n"
+			"# Brightness -0.3 .. 0.3, contrast 0.5 .. 1.8, gamma 0.5 .. 2.2 (higher =\n"
+			"# brighter mid-tones), saturation 0 .. 2, sharpening and fake HDR 0 .. 1.\n"
+			"image_brightness = 0\n"
+			"image_contrast = 1\n"
+			"image_gamma = 1\n"
+			"image_saturation = 1\n"
+			"image_sharpen = 0\n"
+			"image_fake_hdr = 0\n"
+			"\n"
+			"# ---- HUD ---------------------------------------------------------\n"
+			"#\n"
+			"# hud_mode: vanilla (the game's own HUD), immersive (ammo on the inside\n"
+			"# of the gun hand's wrist -- turn it towards you), or hardcore (no ammo\n"
+			"# counts except on a magazine you take out, no health number, and no\n"
+			"# arrows showing where a hit came from). The ammo panel's\n"
+			"# place on the hand: along the gun, up, off the wrist, and its width.\n"
+			"hud_mode = immersive\n"
+			"hud_ammo_forward = -5\n"
+			"hud_ammo_up = -1.5\n"
+			"hud_ammo_out = 2.5\n"
+			"hud_ammo_size = 3.1\n"
+			"# How squarely the wrist must face you for the panel to show (degrees).\n"
+			"hud_ammo_show_angle = 35\n"
+			"# The health panel on the off wrist: a round health gauge, and air and\n"
+			"# mutagen bars beside it when they matter. Tilt turns it from the\n"
+			"# palm side (0) towards the underside of the wrist (90).\n"
+			"hud_wrist_forward = -7\n"
+			"hud_wrist_up = -1\n"
+			"hud_wrist_out = 2\n"
+			"hud_wrist_size = 3.8\n"
+			"hud_wrist_show_angle = 35\n"
+			"hud_wrist_tilt = 30\n"
+			"# The game's own HUD, element by element: damage and zoom overlays and\n"
+			"# screen effects (fades, flashes) cover the whole view; subtitles get their\n"
+			"# own place below the middle of the view (degrees down, size: 1 = the\n"
+			"# game's own size across the whole view). Off: the old single panel.\n"
+			"hud_panel_routing = 1\n"
+			"hud_caption_down = 20\n"
+			"hud_caption_size = 2.6\n"
+			"hud_caption_width = 0.5\n"
+			"hud_hint_above = 14\n"
+			"hud_hint_size = 1.3\n"
+			"# The radio caller's face (top-left in the flat game): size, and degrees\n"
+			"# left of and above the middle of your view. It follows your head.\n"
+			"hud_radio_size = 1.6\n"
+			"hud_radio_left = 24\n"
+			"hud_radio_up = 16\n"
+			"hud_caption_distance = 50\n"
+			"\n"
+			"# ---- THREE-POINT AIMING ---------------------------------------------\n"
+			"#\n"
+			"# Scattergun and assault rifle, held two-handed: bring the gun hand\n"
+			"# back to your shoulder and the gun aims from the shoulder to the front\n"
+			"# hand, like a stock in the shoulder. Full effect within reach units.\n"
+			"three_point_aim = 0\n"
+			"three_point_reach = 11\n"
+			"three_point_shoulder_out = 2.6\n"
+			"three_point_shoulder_down = 8\n"
+			"\n"
+			"# ---- GRENADES -------------------------------------------------------\n"
+			"#\n"
+			"# manual_grenades = 1 (immersive): the grenades you carry hang in a row\n"
+			"# on your belt (five at most). Reach one with the OFF hand, squeeze the\n"
+			"# grip to take it, swing and let go to throw. The throw goes mostly\n"
+			"# where you look, turned towards your hand's swing by grenade_hand_aim\n"
+			"# (left/right) and grenade_hand_pitch (up/down).\n"
+			"# manual_grenades = 0 (button): hold the gun hand's grip to throw.\n"
+			"# The row: up/down from the eyes, side towards the off hand, forward,\n"
+			"# and rotation (0 faces ahead, 90 faces out to the off-hand side).\n"
+			"manual_grenades = 1\n"
+			"grenade_belt_up = -22\n"
+			"grenade_belt_side = 8\n"
+			"grenade_belt_forward = 4\n"
+			"grenade_belt_rotation = 40\n"
+			"# How much the row bends round the waist, degrees per grenade (0 = straight).\n"
+			"grenade_belt_curve = 12\n"
+			"grenade_grab_radius = 7\n"
+			"grenade_press_seconds = 0.35\n"
+			"# Hand speed (units/s) needed at release to throw; slower puts it back.\n"
+			"grenade_toss_speed = 70\n"
+			"grenade_hand_aim = 0.25\n"
+			"grenade_hand_pitch = 0.5\n"
+			"\n"
+			"# ---- ASSAULT RIFLE SCOPE -------------------------------------------\n"
+			"#\n"
+			"# Look into the rifle's scope for a magnified view with a reticle.\n"
+			"# Rendered only while your eye is behind the scope.\n"
+			"scope = 1\n"
+			"scope_magnification = 4\n"
+			"# The scope picture's size in pixels; only that much is rendered.\n"
+			"scope_resolution = 768\n"
+			"# 1 = a new scope picture every frame, 2 = every other frame (half the cost).\n"
+			"scope_rate = 2\n"
+			"\n"
+			"# ---- SCATTERGUN RED DOT --------------------------------------------\n"
+			"#\n"
+			"# A red dot in the scattergun's ring sight, on the shot's line. Look\n"
+			"# down the sight to see it. Size is the dot's radius in degrees.\n"
+			"red_dot = 1\n"
+			"red_dot_size = 0.25\n"
+			"red_dot_brightness = 1\n"
+			"\n"
+			"# ---- WHICH WAY IS FORWARD -----------------------------------------\n"
+			"#\n"
+			"# Forward is set from where the headset faces. At launch it is often\n"
+			"# not on your head yet, so the view also recentres when you put the\n"
+			"# headset on, and once when the first level starts. Recentre by hand\n"
+			"# any time from the VR menu or the recentre button.\n"
+			"recenter_on_headset_on = 1\n"
+			"recenter_on_first_level = 1\n"
+			"\n"
+			"# ---- THE BODY'S FACING ----------------------------------------------\n"
+			"#\n"
+			"# Blade's body faces its own way, not the head's: the holsters, the\n"
+			"# magazine pouch and the shoulders turn with the body. The head may\n"
+			"# turn body_twist_max degrees from it before dragging it round, and it\n"
+			"# settles to where you face over body_turn_seconds (towards the middle\n"
+			"# of your hands when both are out in front). 0 = turn with the head.\n"
+			"body_yaw_tracking = 1\n"
+			"body_twist_max = 40\n"
+			"body_turn_seconds = 1.5\n"
+			"body_turn_hands = 1\n"
+			"# The head pivots on a neck this far behind and below the eyes.\n"
+			"body_neck_back = 5\n"
+			"body_neck_down = 5\n"
+			"# How much of Blade shows with body_proof = 2: hands, forearms, arms\n"
+			"# (up to the shoulders) or full (the whole body, without the head).\n"
+			"body_show = arms\n"
+			"# Full body: the legs walk, run and crouch-walk with the game's human\n"
+			"# animations, read from your install (SE1/models/characters/Humans/\n"
+			"# male_shared). body_legs_run_speed is the speed (u/s) of a full run.\n"
+			"body_legs_walk = 1\n"
+			"body_legs_run_speed = 160\n"
+			"# Fastest the walk cycle may play relative to its own pace. The game\n"
+			"# moves faster than the animations were made for; past this the feet\n"
+			"# slide rather than the legs blurring.\n"
+			"body_legs_rate_max = 1.3\n"
+			"# Full body leaning: the feet stay planted while your head moves less\n"
+			"# than body_lean_step (game units, ~2.5 cm each) and the body leans over\n"
+			"# them; further, the feet step after you. 0 = no planting. Looking\n"
+			"# down curls the chest back up to body_lean_back degrees.\n"
+			"body_lean_step = 8\n"
+			"body_lean_max = 16\n"
+			"body_lean_back = 20\n"
+			"\n"
+			"# ---- MANUAL RELOADING ----------------------------------------------\n"
+			"#\n"
+			"# Needs the VR hands (body_proof = 2). Press reload and the magazine\n"
+			"# drops out; grip with the off hand at the magazine on your off-side\n"
+			"# hip to take one (it stays in your hand); bring it to the gun to seat\n"
+			"# it, and the gun is ready.\n"
+			"# The gun will not fire from the drop until it is seated. If the clip is full or\n"
+			"# you have no spare ammo the magazine stays in. 0 = the stock button.\n"
+			"manual_reload = 1\n"
+			"# The hip pouch, measured from the head like the holster zones:\n"
+			"# side is toward the OFF hand, up is negative (below the head).\n"
+			"manual_reload_pouch_forward = 0\n"
+			"manual_reload_pouch_side = 8\n"
+			"manual_reload_pouch_up = -24\n"
+			"manual_reload_pouch_size_forward = 22\n"
+			"manual_reload_pouch_size_side = 16\n"
+			"manual_reload_pouch_size_up = 24\n"
+			"# How close the off palm must come, in game units (about an inch).\n"
+			"manual_reload_seat_radius = 4\n"
+			"\n"
 			"# ---- PHYSICAL CROUCHING --------------------------------------------\n"
 			"#\n"
 			"# Crouch in the room, crouch in the game. Measured as a FRACTION of\n"
@@ -2209,7 +2619,9 @@ private:
 			"#   off       - nothing drawn\n"
 			"#   off_hand  - the empty hand only\n"
 			"#   both      - both hands, for comparing one against the other\n"
-			"#   auto      - DEFAULT. Off hand always; weapon hand only while you\n"
+			"#   auto      - DEFAULT. Nothing while Blade's hands are shown\n"
+			"#               (body_proof = 2). Without them:\n"
+			"#               off hand always; weapon hand only while you\n"
 			"#               are UNARMED. With a gun in hand the gun already shows\n"
 			"#               where that hand is, so a box over it is clutter --\n"
 			"#               but with no gun the hand is invisible, and the whole\n"
@@ -2349,6 +2761,13 @@ private:
 			"# Per-weapon override, absent by default:\n"
 			"#   two_handed_blend_v_magnum = 0.0\n"
 			"two_handed_blend = 1.0\n"
+			"\n"
+			"# Where to grab, from the hand pose tool: 1 puts each gun's foregrip\n"
+			"# where its `support` hand sits in sinvr_grips.ini, and measures your\n"
+			"# palm against that palm. 0 uses the built-in points instead. A\n"
+			"# two_handed_grip_*_<gun> line in this file still wins for that gun.\n"
+			"# zone_boxes_visible = 1 shows the grab spots as boxes.\n"
+			"two_handed_grip_from_pose = 1\n"
 			"\n"
 			"# ---- BODY ZONES ----------------------------------------------------\n"
 			"#\n"
@@ -2892,6 +3311,33 @@ private:
 			"# grazing angles, which neither MSAA nor sample-rate shading\n"
 			"# touches. Cheap, unlike the setting above.\n"
 			"dxvk_anisotropy = 16\n"
+			"\n"
+			"# Alpha-to-coverage: anti-aliases the see-through edges of grates,\n"
+			"# fences and railings through MSAA, at normal shading cost -- the cheap\n"
+			"# alternative to dxvk_sample_rate_shading (try it with that at 0).\n"
+			"# Needs MSAA on in the game's video settings. Read by the launcher.\n"
+			"dxvk_alpha_to_coverage = 0\n"
+			"\n"
+			"# --- single-pass stereo groundwork (measurement only) ---\n"
+			"# perf_profile: sample where the render thread and DXVK spend their time,\n"
+			"# logged every perf_profile_seconds. sps_probe: every 30 s of play (six\n"
+			"# times), compare one frame's two eye passes draw by draw and log what\n"
+			"# differs between the eyes. Both cost a little while on; leave them 0.\n"
+			"perf_profile = 0\n"
+			"perf_profile_seconds = 20\n"
+			"sps_probe = 0\n"
+			"\n"
+			"# --- single-pass stereo ---\n"
+			"# The game renders the left eye only; our d3d9.dll replays that frame\n"
+			"# for the right eye with every vertex moved to the right eye's view.\n"
+			"# Roughly halves the CPU cost of the eye passes. If the right eye ever\n"
+			"# looks wrong, set it to 0 and restart. Needs the d3d9.dll\n"
+			"# shipped with this build; with an older one it stays off by itself.\n"
+			"# Never used in menus. Water reflections and monitor screens are the\n"
+			"# left eye's in both eyes. single_pass_sky_scale: the 3D skybox's\n"
+			"# scale, 16 in almost every map.\n"
+			"single_pass = 1\n"
+			"single_pass_sky_scale = 16\n"
 			"\n"
 			"# --- clicking menu items below the bottom of your monitor ---\n"
 			"#\n"

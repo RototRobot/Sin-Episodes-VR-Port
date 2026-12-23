@@ -82,7 +82,13 @@ struct GameInputSettings
 	// the stick you turn with" stays true in every configuration without this
 	// code knowing which hand that is.
 	bool turnStickCrouch = true;    // push DOWN to duck -- frees the grip
-	bool turnStickGrenade = false;  // push UP to throw
+	bool turnStickGrenade = false;  // push UP to throw (only if zoom is off)
+	bool turnStickZoom = false;     // push UP to zoom, held (the rifle has a real scope now)
+
+	// The gun hand's grip held on its own (no trigger, not in a holster zone)
+	// this long starts a grenade; letting go throws it. Squeezing the trigger
+	// within the window makes it alt fire instead.
+	float gripGrenadeDelay = 0.3f;
 
 	// ---- THE OFF HAND'S GRIP, WHEN NOTHING ELSE WANTS IT ------------------
 	//
@@ -100,6 +106,7 @@ struct GameInputSettings
 	// That is decided in dllmain from two_handed_mode rather than here -- this
 	// file is told the answer, it does not go looking for it.
 	bool offHandGrenade = true;
+	bool manualGrenades = true;     // manual_grenades: grenades come from the belt
 
 	// How far, and how straight. The second test is what stops a diagonal turn
 	// from also crouching: the push has to be more vertical than horizontal, so
@@ -220,11 +227,16 @@ public:
 	// `dt` is real seconds since the last call, used only for smooth turning.
 	// `moveYawOffset` is degrees to rotate the movement stick by before it is
 	// resolved into +forward/+moveleft/... -- see RotateStick.
-	void Apply( const EngineClient& engine, const VRInputState& in,
+	void Apply( const EngineClient& engine, const VRInputState& inRaw,
 				VRCamera& camera, float dt, float moveYawOffset )
 	{
 		if ( !m_settings.enabled || !engine.Valid() )
 			return;
+		// The off hand's grip is also the magazine and the foregrip: when either
+		// has it, it is not a +use.
+		VRInputState in = inRaw;
+		if ( m_blockUse )
+			in.use = false;
 
 		if ( !in.valid )
 		{
@@ -254,8 +266,48 @@ public:
 		Hold( engine, m_moveLeft, mx < -dz, "+moveleft", "-moveleft" );
 
 		// ---- held actions --------------------------------------------------
-		Hold( engine, m_attack, in.attack, "+attack", "-attack" );
-		Hold( engine, m_attack2, in.attack2, "+attack2", "-attack2" );
+		// ---- the gun hand's grip: holster draw, alt fire, or a grenade -------
+		{
+			const DWORD now = GetTickCount();
+			if ( in.weaponGripPressed )
+			{
+				m_gripDownMs = now;
+				// A press inside a holster zone is a draw (handled below), and
+				// nothing else for the rest of that squeeze.
+				m_gripSpent = m_holsters && m_holsters->Settings().enabled &&
+							  m_holsters->SlotForCurrentZone() > 0;
+				m_gripTrigger = in.weaponTrigger;
+			}
+			if ( in.weaponGrip )
+			{
+				if ( in.weaponTrigger )
+					m_gripTrigger = true;
+				// With grenades on the belt (input/grenade_belt.h) a grenade is
+				// taken from there instead, and the held grip does nothing.
+				if ( !m_settings.manualGrenades &&
+					 !m_gripGrenade && !m_gripSpent && !m_gripTrigger && !m_blockAttack &&
+					 (DWORD)( now - m_gripDownMs ) >=
+						 (DWORD)( m_settings.gripGrenadeDelay * 1000.0f ) )
+				{
+					m_gripGrenade = true;
+					++m_gripGrenades;
+				}
+			}
+			else
+			{
+				m_gripGrenade = false;
+				m_gripSpent = false;
+				m_gripTrigger = false;
+			}
+		}
+		const bool fire = in.weaponTrigger && !in.weaponGrip && !m_blockAttack;
+		// Alt fire is the gun hand's grip + trigger only. The off hand's grip +
+		// trigger used to do it too; that was redundant and is gone.
+		const bool alt = in.pad ? in.attack2
+								: !m_blockAttack && in.weaponTrigger && in.weaponGrip && !m_gripGrenade;
+		Hold( engine, m_melee, in.pad && in.melee, "+melee", "-melee" );
+		Hold( engine, m_attack, fire, "+attack", "-attack" );
+		Hold( engine, m_attack2, alt, "+attack2", "-attack2" );
 		Hold( engine, m_jump, in.jump, "+jump", "-jump" );
 		// ---- USE, and the trace behind it ----------------------------------
 		//
@@ -435,14 +487,17 @@ public:
 		// a button held at the moment the setting changes is released
 		// exactly once instead of sticking down forever.
 		Hold( engine, m_reload,
-			  m_settings.suppressReloadButton ? false : in.reload,
+			  ( !in.pad && ( m_settings.suppressReloadButton || m_blockReloadButton ) ) ? false : in.reload,
 			  "+reload", "-reload" );
 		// Down on the turn stick ducks. ORed with the button and the physical
 		// crouch so there is still exactly ONE writer of +duck -- two would each
 		// track their own idea of whether it is held and the last to release
 		// would win, which is how a player gets stuck crouching.
 		m_stickCrouch = m_settings.turnStickCrouch && StickPushed( in, -1.0f );
-		m_stickGrenade = m_settings.turnStickGrenade && StickPushed( in, +1.0f );
+		m_stickZoom = m_settings.turnStickZoom && StickPushed( in, +1.0f );
+		m_stickGrenade = !m_settings.turnStickZoom && m_settings.turnStickGrenade &&
+						 StickPushed( in, +1.0f );
+		Hold( engine, m_zoom, m_stickZoom && !in.pad, "+zoom", "-zoom" );
 
 		Hold( engine, m_crouch, in.crouch || m_physicalCrouch || m_stickCrouch,
 			  "+duck", "-duck" );
@@ -455,8 +510,10 @@ public:
 		// HELD, not pressed: `+grenade` is a hold, and the off-hand grip gives
 		// a hold for free. Using the press edge would throw on contact and
 		// remove any control over the throw.
-		const bool gripGrenade = m_settings.offHandGrenade && in.offHandGrip;
-		Hold( engine, m_grenade, in.grenade || m_stickGrenade || gripGrenade,
+		// Not while a manual reload has the off hand (it grips to take a magazine).
+		const bool gripGrenade = m_settings.offHandGrenade && in.offHandGrip && !m_blockAttack;
+		Hold( engine, m_grenade,
+			  in.grenade || m_stickGrenade || gripGrenade || m_gripGrenade || m_beltGrenade,
 			  "+grenade", "-grenade" );
 
 		// ---- one-shots -----------------------------------------------------
@@ -465,7 +522,7 @@ public:
 		// cycles. Reusing the button this way means no manifest change and no
 		// rebinding for anyone, and a player who never reaches for a zone sees
 		// no difference at all.
-		if ( in.nextWeapon )
+		if ( in.nextWeapon && !m_beltAtHand )
 		{
 			const int slot = m_holsters ? m_holsters->SlotForCurrentZone() : 0;
 			if ( m_holsters )
@@ -505,41 +562,77 @@ public:
 					engine.ClientCmd( play );
 				}
 			}
-			else if ( !m_holsters || !m_holsters->Settings().enabled
-					  || m_holsters->Settings().gripCycles )
-			{
-				// ---- GRIP OUTSIDE A ZONE ---------------------------------
-				//
-				// The grip is bound to NextWeapon in the manifest and the
-				// holsters only add a CONTEXT to it, so outside a zone it does
-				// what it always did. That is the design -- nothing is lost and
-				// nobody has to rebind -- but it also means a grip pressed
-				// anywhere else swaps your weapon, which is easy to do by
-				// accident while steadying a two-handed gun or just resting a
-				// hand.
-				//
-				// So this line is OFF by default and runs only when
-				// holster_grip_cycles is set back to 1, or when the holsters
-				// are disabled entirely and the grip has nothing else to mean.
-				//
-				// Worth knowing before changing it back: PrevWeapon is bound to
-				// NOTHING on any of the four controller profiles, so this is the
-				// only weapon cycle the mod has. It is safe to lose because SiN
-				// has three guns and there are three zones -- a countable
-				// argument, not a hopeful one. Add a fourth weapon with no zone
-				// assigned and it becomes unreachable, with no keyboard to fall
-				// back on inside a headset.
-				engine.ClientCmd( "invnext\n" );
-			}
+			// Outside a zone the grip no longer cycles weapons: held, it is the
+			// grenade, and the weapon menu (the off hand's upper button) replaced
+			// cycling. holster_grip_cycles is retired with it.
 		}
 		if ( in.prevWeapon )
 			engine.ClientCmd( "invprev\n" );
 		if ( in.flashlight )
 			engine.ClientCmd( "impulse 100\n" );
-		if ( MenuPressed( in.menu ) )
+		// The turn stick's click: once for the flashlight, twice for the pause
+		// menu. The flashlight waits out the double-click window so a double
+		// click does not flick it on and off on the way to the menu.
+		{
+			const DWORD now = GetTickCount();
+			if ( in.turnClickPressed && m_settings.menuDoubleClick )
+				m_flashPendingMs = m_flashPendingMs ? 0 : ( now | 1 );
+			if ( m_flashPendingMs &&
+				 (DWORD)( now - m_flashPendingMs ) >= m_settings.menuDoubleClickMs )
+			{
+				m_flashPendingMs = 0;
+				engine.ClientCmd( "impulse 100\n" );
+			}
+		}
+		if ( in.pad ? in.menu : MenuPressed( in.menu ) )
 			SendEscapeKey();
-		if ( in.recenter )
+		// The off hand's grip, double-clicked: the police radio. Held from the
+		// second press until that grip is let go -- which works whether SiN
+		// treats +policeradio as a hold or as a toggle. Not while the grip is
+		// busy with a magazine or the foregrip.
+		{
+			const DWORD now = GetTickCount();
+			if ( in.offHandGripPressed && !m_blockUse )
+			{
+				if ( m_offGripClickMs &&
+					 (DWORD)( now - m_offGripClickMs ) < m_settings.menuDoubleClickMs )
+				{
+					m_offGripClickMs = 0;
+					m_radioHeld = true;
+					++m_radioOpens;
+					Log( "input: police radio (off-hand grip double click)" );
+				}
+				else
+					m_offGripClickMs = now | 1;
+			}
+			if ( !in.offHandGrip || m_blockUse )
+				m_radioHeld = false;
+			if ( in.pad )
+				m_radioHeld = in.radio;
+			Hold( engine, m_radio, m_radioHeld, "+policeradio", "-policeradio" );
+		}
+		// The move stick's click recentres at once (harmless twice); a double
+		// click is the VR settings menu.
+		if ( in.pad )
+		{
+			if ( in.recenter )
+				camera.Recenter();
+			if ( in.vrMenu )
+				++m_vrMenuRequests;
+		}
+		else if ( in.recenter )
+		{
 			camera.Recenter();
+			const DWORD now = GetTickCount();
+			if ( m_moveClickMs && (DWORD)( now - m_moveClickMs ) < m_settings.menuDoubleClickMs )
+			{
+				m_moveClickMs = 0;
+				++m_vrMenuRequests;
+				Log( "input: VR settings menu requested (double click)" );
+			}
+			else
+				m_moveClickMs = now | 1;
+		}
 
 		// ---- turning -------------------------------------------------------
 		Turn( in.turnX, camera, dt );
@@ -626,7 +719,7 @@ public:
 	{
 		if ( !engine.Valid() || !in.valid )
 			return;
-		if ( MenuPressed( in.menu ) )
+		if ( in.pad ? in.menu : MenuPressed( in.menu ) )
 			SendEscapeKey();
 	}
 
@@ -653,7 +746,19 @@ public:
 		Hold( engine, m_reload, false, "+reload", "-reload" );
 		Hold( engine, m_crouch, false, "+duck", "-duck" );
 		Hold( engine, m_grenade, false, "+grenade", "-grenade" );
+		Hold( engine, m_zoom, false, "+zoom", "-zoom" );
+		Hold( engine, m_radio, false, "+policeradio", "-policeradio" );
+		Hold( engine, m_melee, false, "+melee", "-melee" );
+		m_radioHeld = false;
+		m_offGripClickMs = 0;
+		m_gripGrenade = false;
+		m_gripSpent = false;
+		m_gripTrigger = false;
+		m_flashPendingMs = 0;
 	}
+
+	// Move-stick double clicks so far: the VR settings menu opens on a change.
+	unsigned int VrMenuRequests() const { return m_vrMenuRequests; }
 
 	// Physical crouching, ORed into the crouch button below.
 	//
@@ -663,6 +768,24 @@ public:
 	// which is how a player ends up stuck crouching after letting go of a
 	// button they were not the last to press.
 	void SetPhysicalCrouch( bool v ) { m_physicalCrouch = v; }
+	// Manual reload (manual_reload.h), set each frame before Apply: the trigger
+	// is held off from the magazine drop until the rack, and the reload button
+	// is the reload's own.
+	// The off hand's grip is busy (magazine, foregrip): not a +use this frame.
+	void SetUseBlock( bool v ) { m_blockUse = v; }
+	unsigned int GripGrenades() const { return m_gripGrenades; }
+	// The grenade belt: the gun hand is on a grenade (its grip press is a grab,
+	// not a holster draw), and +grenade is held while one is in the hand.
+	void SetBeltGrenade( bool atHand, bool hold )
+	{
+		m_beltAtHand = atHand;
+		m_beltGrenade = hold;
+	}
+	void SetReloadBlocks( bool attack, bool reloadButton )
+	{
+		m_blockAttack = attack;
+		m_blockReloadButton = reloadButton;
+	}
 
 	// Optional. Null means the grip behaves exactly as it always did.
 	void SetHolsterZones( HolsterZones* h ) { m_holsters = h; }
@@ -813,6 +936,31 @@ private:
 	unsigned int m_commandsIssued = 0;
 	HolsterZones* m_holsters = nullptr;
 	bool m_physicalCrouch = false;
+	bool m_blockAttack = false;
+	bool m_blockReloadButton = false;
+	bool m_blockUse = false;
+	// The gun hand's grip (see Apply).
+	DWORD m_gripDownMs = 0;
+	bool m_gripSpent = false;
+	bool m_gripTrigger = false;
+	bool m_gripGrenade = false;
+	bool m_beltGrenade = false;
+	bool m_beltAtHand = false;
+	unsigned int m_gripGrenades = 0;
+	bool m_zoom = false;
+	bool m_melee = false;
+public:
+	bool Zooming() const { return m_zoom; }
+private:
+	bool m_stickZoom = false;
+	DWORD m_flashPendingMs = 0;
+	DWORD m_moveClickMs = 0;
+	unsigned int m_vrMenuRequests = 0;
+	// The police radio (off-hand grip double click).
+	DWORD m_offGripClickMs = 0;
+	bool m_radioHeld = false;
+	bool m_radio = false;
+	unsigned int m_radioOpens = 0;
 };
 
 } // namespace sinvr

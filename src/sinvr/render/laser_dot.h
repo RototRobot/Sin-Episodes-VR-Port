@@ -201,6 +201,9 @@ public:
 	// Drop every overlay the engine still holds, including last frame's. Called
 	// once at the top of each eye pass, BEFORE anything submits.
 	void ClearOverlays() { m_overlay.Clear(); }
+	// This frame's traced point, for the red dot sight (render/red_dot.h).
+	bool HitThisFrame() const { return m_drawn && m_hitSomething; }
+	const Vector& Point() const { return m_point; }
 
 	// Once per frame from the View_Render hook, BEFORE the eye passes, so the
 	// marker is part of the world both passes render and gets each eye's

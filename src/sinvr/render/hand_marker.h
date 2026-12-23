@@ -50,6 +50,9 @@ enum HandMarkerMode
 
 	// Off hand always; weapon hand ONLY while the player is unarmed.
 	//
+	// NOTHING while Blade's own hands are drawn (body_proof = 2): they show where
+	// the hands are. The rest applies with them off, or when they fail to load.
+	//
 	// The default, and the reason it exists: with a gun in hand the weapon
 	// itself shows where that hand is, far better than a box floating over it.
 	// With NO gun -- the whole intro, and every stretch after a weapon is taken
@@ -117,7 +120,8 @@ public:
 	bool Bind( void* debugOverlayIface ) { return m_overlay.Bind( debugOverlayIface ); }
 	bool Ready() const
 	{
-		return m_settings.mode != kHandMarkerOff && m_overlay.Valid();
+		return m_settings.mode != kHandMarkerOff && m_overlay.Valid() &&
+			   !( m_settings.mode == kHandMarkerAuto && m_bodyShown );
 	}
 
 	// Once per frame. `base` must be the VIEWMODEL's base origin -- see the
@@ -131,11 +135,12 @@ public:
 	// also reads UNKNOWN as armed, so a missing offset draws nothing rather than
 	// putting a box over a gun.
 	void Prepare( const Vector& base, IVRBackend& vr, const VRCamera& camera,
-				  bool gripEngaged, bool unarmed, unsigned int weaponHandle )
+				  bool gripEngaged, bool unarmed, unsigned int weaponHandle, bool bodyShown )
 	{
 		m_count = 0;
 		m_unarmed = unarmed;
 		m_weaponHandle = weaponHandle;
+		m_bodyShown = bodyShown;
 		if ( !Ready() )
 			return;
 
@@ -244,6 +249,12 @@ public:
 		const char* modeName = ( m_settings.mode == kHandMarkerBoth ) ? "BOTH"
 							 : ( m_settings.mode == kHandMarkerAuto ) ? "auto"
 							 : "off hand";
+		if ( m_settings.mode == kHandMarkerAuto && m_bodyShown )
+		{
+			Log( "hands: markers auto -- none, Blade's hands are shown" );
+			return;
+		}
+
 		// In `auto` the weapon-hand box is expected to come and go, so report
 		// the reason it is not drawn. Otherwise "1 drawn" reads as a fault.
 		//
@@ -333,6 +344,7 @@ private:
 	// Last frame's answer from ViewModelAnim::Unarmed(). Cached so LogState can
 	// explain an absent weapon-hand box rather than just omit it.
 	bool m_unarmed = false;
+	bool m_bodyShown = false;
 	// Raw m_hWeapon, carried only so LogState can tell "no gun" apart from
 	// "we read the wrong field".
 	unsigned int m_weaponHandle = 0xFFFFFFFFu;

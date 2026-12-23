@@ -220,7 +220,51 @@ public:
 			m_overlay.Box( headWorldOrigin, mins, maxs, angles,
 						   s.r, s.g, s.b, alpha, 0.0f );
 		}
+
+		// The grab spots on the gun: a faint box as big as the reach that
+		// counts, and a solid dot at the exact point.
+		const QAngle flat = { 0.0f, 0.0f, 0.0f };
+		for ( int i = 0; i < kGunPointCount; ++i )
+		{
+			const GunPoint& p = m_points[i];
+			if ( !p.on )
+				continue;
+			if ( p.radius > 0.0f )
+			{
+				const Vector mn = { -p.radius, -p.radius, -p.radius };
+				const Vector mx = { p.radius, p.radius, p.radius };
+				m_overlay.Box( p.at, mn, mx, flat, p.r, p.g, p.b, 28, 0.0f );
+			}
+			const Vector dn = { -0.4f, -0.4f, -0.4f }, dp = { 0.4f, 0.4f, 0.4f };
+			m_overlay.Box( p.at, dn, dp, flat, p.r, p.g, p.b, 230, 0.0f );
+		}
 		++m_frames;
+	}
+
+	// ---- grab spots on the gun (world space, set before each submit) ------
+	enum GunPointId
+	{
+		kPointForegrip = 0,   // where the support palm takes the gun (cyan)
+		kPointWell,           // the magazine well, seating reach (yellow)
+		kPointPull,           // the palm on the seated magazine, to pull it (orange)
+		kPointOffPalm,        // the off palm being measured (white)
+		kGunPointCount
+	};
+	void SetGunPoint( int id, bool on, const float* at = nullptr, float radius = 0.0f )
+	{
+		if ( id < 0 || id >= kGunPointCount )
+			return;
+		static const int col[kGunPointCount][3] = {
+			{ 0, 230, 230 }, { 250, 230, 40 }, { 255, 140, 0 }, { 255, 255, 255 } };
+		GunPoint& p = m_points[id];
+		p.on = on && at;
+		if ( !p.on )
+			return;
+		p.at = Vector{ at[0], at[1], at[2] };
+		p.radius = radius;
+		p.r = col[id][0];
+		p.g = col[id][1];
+		p.b = col[id][2];
 	}
 
 	// ---- reporting ---------------------------------------------------------
@@ -319,6 +363,15 @@ private:
 	bool m_sizeMode = false;
 	float m_step = 2.0f;
 	unsigned int m_frames = 0;
+
+	struct GunPoint
+	{
+		bool on = false;
+		Vector at = { 0.0f, 0.0f, 0.0f };
+		float radius = 0.0f;
+		int r = 255, g = 255, b = 255;
+	};
+	GunPoint m_points[kGunPointCount];
 };
 
 } // namespace sinvr

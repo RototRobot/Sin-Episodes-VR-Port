@@ -305,10 +305,57 @@ bool SubmitStereo()
 	return true;
 }
 
+// OpenXR: hand over the surfaces themselves -- see IVRBackend::WantsSurfaces.
+void SubmitSurfaceFrame( IDirect3DDevice9* device )
+{
+	IDirect3DSurface9* surfaces[kEyeCount] = { nullptr, nullptr };
+	EyeBounds bounds[kEyeCount];
+	IDirect3DSurface9* backBuffer = nullptr;
+
+	if ( Stereo().Ready() && Stereo().EyeFrameCount() > 0 && Stereo().EyeSurface( kEyeLeft ) &&
+		 Stereo().EyeSurface( kEyeRight ) )
+	{
+		for ( int eye = 0; eye < kEyeCount; ++eye )
+		{
+			surfaces[eye] = Stereo().EyeSurface( eye );
+			bounds[eye] = Stereo().GetEyeBounds( eye );
+		}
+	}
+	else if ( SUCCEEDED( device->GetBackBuffer( 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer ) ) &&
+			  backBuffer )
+	{
+		// No eye passes yet: the same flat picture to both.
+		surfaces[kEyeLeft] = surfaces[kEyeRight] = backBuffer;
+	}
+
+	const bool ok = g_vr->SubmitSurfaces( surfaces, bounds );
+	const bool stereo = backBuffer == nullptr;
+	if ( backBuffer )
+		backBuffer->Release();
+
+	// Only stereo frames count towards giving up: a multisampled backbuffer
+	// cannot be copied as it is, and the eye passes that replace it are coming.
+	if ( ok )
+		g_consecutiveSubmitFailures = 0;
+	else if ( stereo && ++g_consecutiveSubmitFailures >= kMaxConsecutiveSubmitFailures )
+	{
+		char why[128];
+		_snprintf_s( why, sizeof( why ), _TRUNCATE, "%d consecutive OpenXR frames failed",
+					 g_consecutiveSubmitFailures );
+		DisableSubmissionForSafety( why );
+	}
+}
+
 void SubmitFrame( IDirect3DDevice9* device )
 {
 	if ( !g_d3dvr || !g_vr || !g_vr->CanSubmit() )
 		return;
+
+	if ( g_vr->WantsSurfaces() )
+	{
+		SubmitSurfaceFrame( device );
+		return;
+	}
 
 	// Real stereo when the eye passes have produced surfaces; otherwise fall
 	// back to the mono path so a stereo failure still leaves a usable image.
@@ -831,11 +878,15 @@ HWND ResolveGameWindow( IDirect3DDevice9* device, HWND fromPresent )
 // GPU ends up timing out (TDR / VK_ERROR_DEVICE_LOST) rather than failing
 // cleanly.
 //-----------------------------------------------------------------------------
+void ( *g_beforeReset )() = nullptr;
+
 HRESULT __stdcall Detour_Reset( IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params )
 {
 	Log( "d3d9: device reset -- releasing eye surfaces" );
 	Breadcrumb( "d3d9: device reset" );
 	Stereo().ReleaseEyeSurfaces();
+	if ( g_beforeReset )
+		g_beforeReset();
 
 	// No guard against a reset caused by our own resize any more: the game
 	// window is never resized. See the section above for why that is the one
@@ -942,6 +993,7 @@ HRESULT __stdcall Detour_Present( IDirect3DDevice9* device, const RECT* src, con
 			// holds the poses it was actually drawn with. WaitGetPoses then
 			// fetches the next frame's, which Update() picks up at the top of
 			// the following frame -- the pairing the pose cache already assumes.
+			g_vr->PrepareDevice( g_d3dvr, device );   // OpenXR: the session, once
 			if ( !g_vr->HavePoses() )
 				g_vr->BeginFrame();     // first frame: nothing to submit against yet
 
@@ -1024,6 +1076,9 @@ bool HookPresentViaTemporaryDevice()
 	// Measurement only -- counts draws and reads back depth state, changes
 	// nothing. Shares this throwaway device because the vtable is per-class.
 	Probe().Install( dummy );
+	// Single-pass stereo probe: counts screen copies while a trace records.
+	g_spsMaterialName = []() -> const char* { return Probe().BoundMaterial(); };
+	InstallSpsHooks( dummy );
 
 	// The vtable is per-class and static, so it survives these releases.
 	dummy->Release();
@@ -1052,6 +1107,58 @@ bool InstallD3D9PresentHook( IVRBackend* backend, bool submitEnabled )
 void CaptureEye( int eye )
 {
 	CaptureEyeImpl( eye );
+}
+
+void SetBeforeDeviceReset( void ( *fn )() )
+{
+	g_beforeReset = fn;
+}
+
+bool D3D9StereoAvailable()
+{
+	static int s_version = -1;
+	if ( s_version < 0 )
+	{
+		s_version = 0;
+		HMODULE d3d9 = GetModuleHandleA( "d3d9.dll" );
+		using VersionFn = UINT( __stdcall* )();
+		VersionFn fn = d3d9 ? (VersionFn)GetProcAddress( d3d9, "SinVRStereoVersion" ) : nullptr;
+		if ( fn )
+			s_version = (int)fn();
+		Log( "d3d9: single-pass stereo %s (SinVRStereoVersion %d, need %u)",
+			 s_version >= (int)kStereoAbiVersion ? "available"
+												 : "NOT available -- this d3d9.dll is older than this sinvr.dll",
+			 s_version, kStereoAbiVersion );
+	}
+	return s_version >= (int)kStereoAbiVersion && g_d3dvr && g_device && !g_deviceLost;
+}
+
+bool D3D9StereoBeginRecord()
+{
+	if ( !D3D9StereoAvailable() )
+		return false;
+	IDirect3DSurface9* backBuffer = nullptr;
+	if ( FAILED( g_device->GetBackBuffer( 0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer ) ) || !backBuffer )
+		return false;
+	// DXVK only compares against this pointer; the swapchain keeps the surface.
+	const HRESULT hr = g_d3dvr->BeginStereoRecord( backBuffer );
+	backBuffer->Release();
+	return SUCCEEDED( hr );
+}
+
+bool D3D9StereoEndRecord()
+{
+	return D3D9StereoAvailable() && SUCCEEDED( g_d3dvr->EndStereoRecord() );
+}
+
+bool D3D9StereoReplay( const D3D9StereoFrameDesc& desc )
+{
+	return D3D9StereoAvailable() && SUCCEEDED( g_d3dvr->ReplayStereo( &desc ) );
+}
+
+bool D3D9StereoGetStats( D3D9StereoStats& out )
+{
+	return D3D9StereoAvailable() && SUCCEEDED( g_d3dvr->GetStereoStats( &out ) );
 }
 
 IDirect3DDevice9* D3D9Device()

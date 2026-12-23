@@ -825,6 +825,19 @@ public:
 	}
 
 	const Vector& ShootOriginWorld() const { return m_shootOrigin; }
+	// The gun's pose as last written (world), for things fixed to it.
+	// This gun's model origin from the hand, along the gun.
+	Vector HandToModel() const
+	{
+		const ModelOffsets e = Eff();
+		return Vector{ e.forward, e.right, e.up };
+	}
+	bool LastPose( Vector& origin, QAngle& angles ) const
+	{
+		origin = m_lastOrigin;
+		angles = m_lastAngles;
+		return m_haveLastPose;
+	}
 	bool HaveShootOrigin() const { return m_haveShootOrigin; }
 
 	// ---- WHERE THE GUN ACTUALLY IS, IN WORLD SPACE -------------------------

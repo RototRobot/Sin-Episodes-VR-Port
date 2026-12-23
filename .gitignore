@@ -45,3 +45,7 @@ desktop.ini
 *.exp
 *.lib
 *.idb
+
+# ---- Python's compiled files: they record the full path they were made from --
+__pycache__/
+*.pyc

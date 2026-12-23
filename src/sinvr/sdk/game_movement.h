@@ -59,6 +59,7 @@
 #include "source_interfaces.h"
 #include "engine_trace.h"
 #include "shot_probe.h"
+#include "off_hand_use.h"
 #include "../hooks/vtable_hook.h"
 #include "../../common/log.h"
 
@@ -329,6 +330,7 @@ inline void __fastcall Detour_ProcessMovement( void* thisptr, void* edx,
 											   void* player, void* moveData )
 {
 	Movement().Note( moveData );
+	OffUse().OnTick( player );
 
 	// BEFORE the original, so the engine's own movement code runs from the
 	// position we placed and resolves anything our step got wrong. Writing

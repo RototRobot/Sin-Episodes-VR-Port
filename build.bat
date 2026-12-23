@@ -62,6 +62,13 @@ if not exist "%OPENVR%\headers\openvr.h" (
     exit /b 1
 )
 
+rem OpenXR: headers and the 32-bit loader, both in third_party. Delay-loaded, so
+rem a missing openxr_loader.dll costs OpenXR and nothing else. Vulkan's headers
+rem come with DXVK; only types are used, nothing links to Vulkan.
+set "OPENXR=%ROOT%third_party\openxr"
+set "VKHEADERS=%ROOT%dxvk-sinvr\include\vulkan\include"
+set XRLINK="%OPENXR%\lib\win32\openxr_loader.lib" delayimp.lib /DELAYLOAD:openxr_loader.dll
+
 set CFLAGS=/nologo /c /EHa /O2 /MT /W3 /std:c++17 /DWIN32 /D_WINDOWS /DNDEBUG /D_CRT_SECURE_NO_WARNINGS
 set LDFLAGS=/nologo /DLL /MACHINE:X86
 
@@ -73,16 +80,35 @@ if errorlevel 1 goto :fail
 cl %CFLAGS% /I"%OPENVR%\headers" /Fo"%OBJ%\openvr_backend.obj" "%ROOT%src\sinvr\vr\openvr_backend.cpp"
 if errorlevel 1 goto :fail
 
+cl %CFLAGS% /I"%OPENXR%\include" /I"%VKHEADERS%" /Fo"%OBJ%\openxr_backend.obj" "%ROOT%src\sinvr\vr\openxr_backend.cpp"
+if errorlevel 1 goto :fail
+
 cl %CFLAGS% /Fo"%OBJ%\d3d9_present_hook.obj" "%ROOT%src\sinvr\render\d3d9_present_hook.cpp"
 if errorlevel 1 goto :fail
 
 cl %CFLAGS% /Fo"%OBJ%\stereo.obj" "%ROOT%src\sinvr\render\stereo.cpp"
 if errorlevel 1 goto :fail
 
+rem The VR settings menu: Dear ImGui (third_party\imgui, MIT) and its D3D9
+rem renderer, in their own objects so nothing else in the mod sees ImGui. No
+rem Win32 backend: the menu is worked from the controllers only.
+set "IMGUI=%ROOT%third_party\imgui"
+set "IMGUI_OBJS="
+for %%F in (imgui imgui_draw imgui_tables imgui_widgets imgui_impl_dx9) do (
+    cl %CFLAGS% /W1 /I"%IMGUI%" /Fo"%OBJ%\%%F.obj" "%IMGUI%\%%F.cpp"
+    if errorlevel 1 goto :fail
+)
+set IMGUI_OBJS="%OBJ%\imgui.obj" "%OBJ%\imgui_draw.obj" "%OBJ%\imgui_tables.obj" "%OBJ%\imgui_widgets.obj" "%OBJ%\imgui_impl_dx9.obj"
+
+cl %CFLAGS% /I"%IMGUI%" /Fo"%OBJ%\vr_menu_ui.obj" "%ROOT%src\sinvr\ui\vr_menu_ui.cpp"
+if errorlevel 1 goto :fail
+
 rem No d3d9.lib: Direct3DCreate9 and Direct3DCreateVR9 are both resolved at
 rem runtime via GetProcAddress, so sinvr.dll keeps zero load-time dependencies.
 link %LDFLAGS% /OUT:"%OUT%\sinvr.dll" "%OBJ%\sinvr_main.obj" "%OBJ%\openvr_backend.obj" ^
-    "%OBJ%\d3d9_present_hook.obj" "%OBJ%\stereo.obj" kernel32.lib user32.lib
+    "%OBJ%\openxr_backend.obj" ^
+    "%OBJ%\d3d9_present_hook.obj" "%OBJ%\stereo.obj" "%OBJ%\vr_menu_ui.obj" %IMGUI_OBJS% ^
+    kernel32.lib user32.lib advapi32.lib %XRLINK%
 if errorlevel 1 goto :fail
 
 echo.
@@ -104,11 +130,14 @@ rem /I openvr headers: the launcher asks the runtime for the headset's
 rem recommended render size so the game window matches it. Headers only --
 rem openvr_api.dll is still loaded at runtime, so the launcher starts even
 rem with no runtime installed.
-cl %CFLAGS% /I"%OPENVR%\headers" /Fo"%OBJ%\launcher_main.obj" "%ROOT%src\launcher\main.cpp"
+cl %CFLAGS% /I"%OPENVR%\headers" /I"%OPENXR%\include" /Fo"%OBJ%\launcher_main.obj" "%ROOT%src\launcher\main.cpp"
 if errorlevel 1 goto :fail
 
 link /nologo /MACHINE:X86 /SUBSYSTEM:CONSOLE /OUT:"%OUT%\sinvr_launcher.exe" ^
-    "%OBJ%\launcher_main.obj" kernel32.lib user32.lib advapi32.lib gdi32.lib
+    "%OBJ%\launcher_main.obj" kernel32.lib user32.lib advapi32.lib gdi32.lib %XRLINK%
+if errorlevel 1 goto :fail
+
+copy /Y "%OPENXR%\bin\win32\openxr_loader.dll" "%OUT%\openxr_loader.dll" >nul
 if errorlevel 1 goto :fail
 
 rem The OpenVR action manifest and its default bindings. Staged into build\ with
@@ -138,9 +167,10 @@ echo === built ===
 echo   %OUT%\sinvr.dll
 echo   %OUT%\dinput8.dll
 echo   %OUT%\sinvr_launcher.exe
+echo   %OUT%\openxr_loader.dll
 echo   %OUT%\actions\  (OpenVR action manifest + default bindings)
 echo.
-echo Copy all three DLLs, sinvr_launcher.exe and the actions\ FOLDER next to
+echo Copy all four DLLs, sinvr_launcher.exe and the actions\ FOLDER next to
 echo SinEpisodes.exe on the VR rig, then start the game with sinvr_launcher.exe
 echo rather than through Steam.
 exit /b 0

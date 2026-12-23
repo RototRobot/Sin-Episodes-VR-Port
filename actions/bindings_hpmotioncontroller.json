@@ -1,0 +1,136 @@
+{
+   "name": "SiN VR defaults",
+   "description": "Gun hand: trigger fires, grip + trigger alt fire, hold grip for a grenade, upper button reloads. Off hand: grip takes magazines / holds the foregrip / uses, upper button holds the weapon menu. Lower buttons jump.",
+   "controller_type": "hpmotioncontroller",
+   "action_manifest_version": 0,
+   "bindings": {
+      "/actions/sinvr": {
+         "sources": [
+            {
+               "path": "/user/hand/left/input/joystick",
+               "mode": "joystick",
+               "parameters": {
+                  "deadzone_pct": "10"
+               },
+               "inputs": {
+                  "position": {
+                     "output": "/actions/sinvr/in/Stick"
+                  },
+                  "click": {
+                     "output": "/actions/sinvr/in/StickClick"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/trigger",
+               "mode": "trigger",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Trigger"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/grip",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Grip"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/x",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonA"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/y",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonB"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/joystick",
+               "mode": "joystick",
+               "parameters": {
+                  "deadzone_pct": "10"
+               },
+               "inputs": {
+                  "position": {
+                     "output": "/actions/sinvr/in/Stick"
+                  },
+                  "click": {
+                     "output": "/actions/sinvr/in/StickClick"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/trigger",
+               "mode": "trigger",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Trigger"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/grip",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Grip"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/a",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonA"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/b",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonB"
+                  }
+               }
+            }
+         ],
+         "haptics": [
+            {
+               "output": "/actions/sinvr/out/Haptic",
+               "path": "/user/hand/left/output/haptic"
+            },
+            {
+               "output": "/actions/sinvr/out/Haptic",
+               "path": "/user/hand/right/output/haptic"
+            }
+         ],
+         "poses": [],
+         "skeleton": [
+            {
+               "output": "/actions/sinvr/in/HandSkeletonLeft",
+               "path": "/user/hand/left/input/skeleton/left"
+            },
+            {
+               "output": "/actions/sinvr/in/HandSkeletonRight",
+               "path": "/user/hand/right/input/skeleton/right"
+            }
+         ],
+         "chords": []
+      }
+   }
+}

@@ -1,6 +1,6 @@
 {
    "name": "SiN VR defaults",
-   "description": "Wands have no sticks and few buttons, so each trackpad does double duty: position drives movement or turning, click is a separate action.",
+   "description": "Gun hand: trigger fires, grip + trigger alt fire, hold grip for a grenade, upper button reloads. Off hand: grip takes magazines / holds the foregrip / uses, upper button holds the weapon menu. Lower buttons jump. Wands: the trackpad is the stick; there is no jump button by default.",
    "controller_type": "vive_controller",
    "action_manifest_version": 0,
    "bindings": {
@@ -10,38 +10,14 @@
                "path": "/user/hand/left/input/trackpad",
                "mode": "joystick",
                "parameters": {
-                  "deadzone_pct": "15"
+                  "deadzone_pct": "10"
                },
                "inputs": {
                   "position": {
-                     "output": "/actions/sinvr/in/Move"
+                     "output": "/actions/sinvr/in/Stick"
                   },
                   "click": {
-                     "output": "/actions/sinvr/in/Grenade"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/right/input/trackpad",
-               "mode": "joystick",
-               "parameters": {
-                  "deadzone_pct": "15"
-               },
-               "inputs": {
-                  "position": {
-                     "output": "/actions/sinvr/in/Turn"
-                  },
-                  "click": {
-                     "output": "/actions/sinvr/in/Jump"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/right/input/trigger",
-               "mode": "trigger",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Attack"
+                     "output": "/actions/sinvr/in/StickClick"
                   }
                }
             },
@@ -50,16 +26,7 @@
                "mode": "trigger",
                "inputs": {
                   "click": {
-                     "output": "/actions/sinvr/in/Attack2"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/right/input/grip",
-               "mode": "button",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Use"
+                     "output": "/actions/sinvr/in/Trigger"
                   }
                }
             },
@@ -68,16 +35,7 @@
                "mode": "button",
                "inputs": {
                   "click": {
-                     "output": "/actions/sinvr/in/Reload"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/right/input/application_menu",
-               "mode": "button",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/NextWeapon"
+                     "output": "/actions/sinvr/in/Grip"
                   }
                }
             },
@@ -86,7 +44,49 @@
                "mode": "button",
                "inputs": {
                   "click": {
-                     "output": "/actions/sinvr/in/Menu"
+                     "output": "/actions/sinvr/in/ButtonB"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/trackpad",
+               "mode": "joystick",
+               "parameters": {
+                  "deadzone_pct": "10"
+               },
+               "inputs": {
+                  "position": {
+                     "output": "/actions/sinvr/in/Stick"
+                  },
+                  "click": {
+                     "output": "/actions/sinvr/in/StickClick"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/trigger",
+               "mode": "trigger",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Trigger"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/grip",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Grip"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/application_menu",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonB"
                   }
                }
             }
@@ -102,7 +102,16 @@
             }
          ],
          "poses": [],
-         "skeleton": [],
+         "skeleton": [
+            {
+               "output": "/actions/sinvr/in/HandSkeletonLeft",
+               "path": "/user/hand/left/input/skeleton/left"
+            },
+            {
+               "output": "/actions/sinvr/in/HandSkeletonRight",
+               "path": "/user/hand/right/input/skeleton/right"
+            }
+         ],
          "chords": []
       }
    }

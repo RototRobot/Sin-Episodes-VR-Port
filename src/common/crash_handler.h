@@ -371,6 +371,7 @@ inline void DescribeVRModules( void ( *sink )( const char*, ... ) )
 		"vrclient.dll",          // SteamVR's in-process client
 		"openvr_api.dll",
 		"openvr_api_dxvk.dll",
+		"openxr_loader.dll",
 		"d3d9.dll",              // our DXVK
 		"sinvr.dll",
 	};

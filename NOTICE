@@ -30,6 +30,18 @@ have their own terms:
                       redistributed unmodified in the release package.
                       https://github.com/ValveSoftware/openvr
 
+  OpenXR SDK          Apache License 2.0, Copyright (c) The Khronos Group Inc.
+                      Release 1.1.63, unmodified, in third_party/openxr/.
+                      openxr_loader.dll is built from it and redistributed in
+                      the release package.
+                      https://github.com/KhronosGroup/OpenXR-SDK-Source
+
+  Dear ImGui          MIT, Copyright (c) 2014-2025 Omar Cornut. Version
+                      1.91.8, unmodified, in third_party/imgui/ (its own
+                      LICENSE.txt is there), compiled into sinvr.dll for the
+                      VR settings menu.
+                      https://github.com/ocornut/imgui
+
   SiN Episodes:       (c) Ritual Entertainment. This project is not affiliated
   Emergence           with or endorsed by Ritual, Valve, or any rights holder,
                       and requires a legitimate copy of the game.

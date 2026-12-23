@@ -1,6 +1,6 @@
 {
    "name": "SiN VR defaults",
-   "description": "Left stick moves and clicks for menu, right stick turns and clicks to recentre, triggers fire.",
+   "description": "Gun hand: trigger fires, grip + trigger alt fire, hold grip for a grenade, upper button reloads. Off hand: grip takes magazines / holds the foregrip / uses, upper button holds the weapon menu. Lower buttons jump.",
    "controller_type": "oculus_touch",
    "action_manifest_version": 0,
    "bindings": {
@@ -14,10 +14,46 @@
                },
                "inputs": {
                   "position": {
-                     "output": "/actions/sinvr/in/Move"
+                     "output": "/actions/sinvr/in/Stick"
                   },
                   "click": {
-                     "output": "/actions/sinvr/in/Menu"
+                     "output": "/actions/sinvr/in/StickClick"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/trigger",
+               "mode": "trigger",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Trigger"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/grip",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/Grip"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/x",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonA"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/left/input/y",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonB"
                   }
                }
             },
@@ -29,10 +65,10 @@
                },
                "inputs": {
                   "position": {
-                     "output": "/actions/sinvr/in/Turn"
+                     "output": "/actions/sinvr/in/Stick"
                   },
                   "click": {
-                     "output": "/actions/sinvr/in/Recenter"
+                     "output": "/actions/sinvr/in/StickClick"
                   }
                }
             },
@@ -41,52 +77,7 @@
                "mode": "trigger",
                "inputs": {
                   "click": {
-                     "output": "/actions/sinvr/in/Attack"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/left/input/trigger",
-               "mode": "trigger",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Attack2"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/right/input/a",
-               "mode": "button",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Jump"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/right/input/b",
-               "mode": "button",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Use"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/left/input/x",
-               "mode": "button",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Reload"
-                  }
-               }
-            },
-            {
-               "path": "/user/hand/left/input/y",
-               "mode": "button",
-               "inputs": {
-                  "click": {
-                     "output": "/actions/sinvr/in/Flashlight"
+                     "output": "/actions/sinvr/in/Trigger"
                   }
                }
             },
@@ -95,16 +86,25 @@
                "mode": "button",
                "inputs": {
                   "click": {
-                     "output": "/actions/sinvr/in/NextWeapon"
+                     "output": "/actions/sinvr/in/Grip"
                   }
                }
             },
             {
-               "path": "/user/hand/left/input/grip",
+               "path": "/user/hand/right/input/a",
                "mode": "button",
                "inputs": {
                   "click": {
-                     "output": "/actions/sinvr/in/NextWeapon"
+                     "output": "/actions/sinvr/in/ButtonA"
+                  }
+               }
+            },
+            {
+               "path": "/user/hand/right/input/b",
+               "mode": "button",
+               "inputs": {
+                  "click": {
+                     "output": "/actions/sinvr/in/ButtonB"
                   }
                }
             }
@@ -120,7 +120,16 @@
             }
          ],
          "poses": [],
-         "skeleton": [],
+         "skeleton": [
+            {
+               "output": "/actions/sinvr/in/HandSkeletonLeft",
+               "path": "/user/hand/left/input/skeleton/left"
+            },
+            {
+               "output": "/actions/sinvr/in/HandSkeletonRight",
+               "path": "/user/hand/right/input/skeleton/right"
+            }
+         ],
          "chords": []
       }
    }

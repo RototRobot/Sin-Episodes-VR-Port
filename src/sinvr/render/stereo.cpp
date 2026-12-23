@@ -27,6 +27,7 @@
 #include "../hooks/vtable_hook.h"
 #include "../../common/log.h"
 #include "d3d9_present_hook.h"
+#include "d3d9_vr_iface.h"
 #include "draw_probe.h"
 
 namespace sinvr {
@@ -430,6 +431,66 @@ const char* MaterialName( void* material )
 		++g_materialNameFailures;
 		return nullptr;
 	}
+}
+
+// ---- MATERIAL NAMES, CACHED BY POINTER --------------------------------------
+//
+// The profile (2026-12-22) put MaterialName at the top of sinvr's own time in
+// the eye passes: Bind runs for every material change, and each call paid an
+// SEH frame, a virtual call and a scan of the name. A material's name does not
+// change while it lives, so it is looked up once and kept -- as a COPY, so a
+// freed material can never leave a dangling pointer behind. Cleared on device
+// reset (Source resets on level load, when materials are freed) and every few
+// thousand frames, so a recycled address cannot keep a wrong name for long.
+struct MaterialNameEntry
+{
+	void* material;
+	bool valid;
+	char name[64];
+};
+constexpr unsigned int kMaterialNameCacheSize = 4096;     // power of two
+MaterialNameEntry g_materialNameCache[kMaterialNameCacheSize];
+unsigned int g_materialNameCacheUsed = 0;
+unsigned long long g_materialNameHits = 0, g_materialNameMisses = 0;
+
+void ClearMaterialNameCache()
+{
+	memset( g_materialNameCache, 0, sizeof( g_materialNameCache ) );
+	g_materialNameCacheUsed = 0;
+}
+
+const char* CachedMaterialName( void* material )
+{
+	if ( !material )
+		return nullptr;
+
+	const unsigned int h = (unsigned int)( ( (uintptr_t)material >> 3 ) * 2654435761u ) >> 20;
+	for ( unsigned int i = 0; i < 8; ++i )
+	{
+		MaterialNameEntry& e = g_materialNameCache[( h + i ) & ( kMaterialNameCacheSize - 1 )];
+		if ( e.material == material )
+		{
+			++g_materialNameHits;
+			return e.valid ? e.name : nullptr;
+		}
+		if ( !e.material )
+		{
+			++g_materialNameMisses;
+			const char* name = MaterialName( material );
+			e.material = material;
+			e.valid = name != nullptr;
+			if ( e.valid )
+			{
+				strncpy( e.name, name, sizeof( e.name ) - 1 );
+				e.name[sizeof( e.name ) - 1] = 0;
+			}
+			if ( ++g_materialNameCacheUsed > kMaterialNameCacheSize * 3 / 4 )
+				ClearMaterialNameCache();   // keep probe chains short; refills in a frame
+			return e.valid ? e.name : nullptr;
+		}
+	}
+	++g_materialNameMisses;
+	return MaterialName( material );
 }
 
 void NoteMaterial( const char* name, int window )
@@ -880,6 +941,15 @@ void ApplyEyeProjection( void* thisptr )
 	InterlockedIncrement( &g_countProjReplaced );
 }
 
+Vector g_lastViewCamera = { 0.0f, 0.0f, 0.0f };
+bool g_haveLastViewCamera = false;
+
+// Single-pass stereo: the VIEW matrix the engine loaded for eye 0's main view
+// (the one whose camera sits at eye 0). Eye 1's view is derived from it, so
+// the eye-to-eye transform never depends on our guess of the engine's axes.
+VMatrix g_spView0;
+bool g_spHaveView0 = false;
+
 void __fastcall Detour_LoadMatrix( void* thisptr, void* edx, const VMatrix* matrix )
 {
 	if ( g_inOurLoad || !matrix || !g_stereo.InEyePass() )
@@ -913,6 +983,31 @@ void __fastcall Detour_LoadMatrix( void* thisptr, void* edx, const VMatrix* matr
 	}
 
 	InterlockedIncrement( &g_countLoadView );
+
+	// Where this view's camera is, for the body model: it is drawn only into
+	// the view whose camera sits at the eye, which is how the 3D skybox (its own
+	// scaled camera) and reflections (a mirrored one) are told apart from the
+	// main scene. A rigid view matrix [R t] puts the camera at -R^T t.
+	g_lastViewCamera.x = -( matrix->m[0][0] * matrix->m[0][3] + matrix->m[1][0] * matrix->m[1][3] +
+							matrix->m[2][0] * matrix->m[2][3] );
+	g_lastViewCamera.y = -( matrix->m[0][1] * matrix->m[0][3] + matrix->m[1][1] * matrix->m[1][3] +
+							matrix->m[2][1] * matrix->m[2][3] );
+	g_lastViewCamera.z = -( matrix->m[0][2] * matrix->m[0][3] + matrix->m[1][2] * matrix->m[1][3] +
+							matrix->m[2][2] * matrix->m[2][3] );
+	g_haveLastViewCamera = true;
+
+	if ( g_stereo.SinglePassRecording() && !g_spHaveView0 )
+	{
+		const Vector& o = g_stereo.SinglePassOrigin0();
+		const float dx = g_lastViewCamera.x - o.x;
+		const float dy = g_lastViewCamera.y - o.y;
+		const float dz = g_lastViewCamera.z - o.z;
+		if ( dx * dx + dy * dy + dz * dz < 1.0f )
+		{
+			g_spView0 = *matrix;
+			g_spHaveView0 = true;
+		}
+	}
 
 	// When we own CViewSetup, the eye offset is already in the origin the engine
 	// built this matrix from -- and in every derived view too. Offsetting here as
@@ -1112,7 +1207,7 @@ void __fastcall Detour_Bind( void* thisptr, void* edx, void* material,
 	// Classified on EVERY bind, not only inside an eye pass: a bind that
 	// happened outside one would otherwise leave a stale name standing, and the
 	// depth fix would classify the next draw from the wrong material.
-	const char* name = g_inOurLoad ? nullptr : MaterialName( material );
+	const char* name = g_inOurLoad ? nullptr : CachedMaterialName( material );
 	if ( !g_inOurLoad )
 		Probe().SetCurrentMaterial( name );
 
@@ -1128,16 +1223,227 @@ void __fastcall Detour_Bind( void* thisptr, void* edx, void* material,
 	Probe().NoteBound( g_inOurLoad ? nullptr : name );
 }
 
+// ---- per-element HUD routing state (see StereoRenderer::SetHeadBasis) ----
+enum HudRoute
+{
+	kRouteNormal = 0,
+	kRouteFullView = 1,
+	kRouteCaption = 2,
+	kRouteHint = 3,
+	kRouteRadio = 4,
+};
+int g_hudRoute = kRouteNormal;
+bool g_orthoReissue = false;
+// The last game HUD ortho of this eye pass: re-issued with another route while
+// one element paints, then put back exactly.
+struct HudOrthoState
+{
+	bool valid = false;
+	void* ms = nullptr;
+	double l = 0, t = 0, r = 0, b = 0, zn = 0, zf = 0;
+	VMatrix pre;    // projection before the game's Ortho
+	VMatrix post;   // after it (and our routing of it)
+} g_hudOrtho;
+float g_captionCx = 0.0f, g_captionCy = 0.0f;   // the caption box's centre, 2D
+unsigned int g_routeFull = 0, g_routeCaption = 0, g_routeHidden = 0, g_routeSkipped = 0;
+unsigned int g_tinyUntouched = 0;
+
+// Where a head-relative world vector lands on this eye, as fractions of the
+// rendered frustum -- the anchor's projection, shared with the captions.
+bool HeadVectorToFraction( const Vector& v, const Vector& hf, const Vector& hr, const Vector& hu,
+						   const EyeParams& eye, float l, float r, float t, float b, float& fx,
+						   float& fy );
+
+// ---- SINGLE-PASS STEREO: THE HUD'S EYE-1 WINDOW -----------------------------
+//
+// In single-pass the engine renders eye 0 only and our d3d9.dll replays it for
+// eye 1. A 3D view can be corrected from its matrix alone; a 2D ortho cannot --
+// it has no camera -- yet each eye's HUD window here is different on purpose
+// (convergence, the anchor's parallax). So for every ortho of eye 0's recorded
+// pass, the body below is first run DRY with the eye set to 1: nothing reaches
+// the engine, every side effect is skipped, and the window eye 1 would have
+// been given is captured. The real call then registers the pair -- eye 0's
+// resulting projection and the clip-space correction to eye 1's -- for the
+// replay to match against.
+bool g_orthoDryRun = false;
+bool g_orthoDryHit = false;
+double g_orthoDryWin[4] = { 0, 0, 0, 0 };
+bool g_orthoPairPending = false;
+
+D3D9StereoOverride g_spOverrides[kStereoMaxOverrides];
+unsigned int g_spOverrideCount = 0;
+unsigned int g_spOverrideDropped = 0;
+
+bool InvertMatrix4( const double in[4][4], double out[4][4] )
+{
+	double a[4][8];
+	for ( int i = 0; i < 4; ++i )
+		for ( int j = 0; j < 4; ++j )
+		{
+			a[i][j] = in[i][j];
+			a[i][j + 4] = ( i == j ) ? 1.0 : 0.0;
+		}
+	for ( int c = 0; c < 4; ++c )
+	{
+		int p = c;
+		for ( int r = c + 1; r < 4; ++r )
+			if ( fabs( a[r][c] ) > fabs( a[p][c] ) )
+				p = r;
+		if ( fabs( a[p][c] ) < 1e-12 )
+			return false;
+		if ( p != c )
+			for ( int j = 0; j < 8; ++j )
+			{
+				const double t = a[c][j];
+				a[c][j] = a[p][j];
+				a[p][j] = t;
+			}
+		const double inv = 1.0 / a[c][c];
+		for ( int j = 0; j < 8; ++j )
+			a[c][j] *= inv;
+		for ( int r = 0; r < 4; ++r )
+		{
+			if ( r == c )
+				continue;
+			const double f = a[r][c];
+			if ( f != 0.0 )
+				for ( int j = 0; j < 8; ++j )
+					a[r][j] -= f * a[c][j];
+		}
+	}
+	for ( int i = 0; i < 4; ++i )
+		for ( int j = 0; j < 4; ++j )
+			out[i][j] = a[i][j + 4];
+	return true;
+}
+
+void MulMatrix4( const double a[4][4], const double b[4][4], double out[4][4] )
+{
+	for ( int i = 0; i < 4; ++i )
+		for ( int j = 0; j < 4; ++j )
+			out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+}
+
+// pre: the projection before the Ortho call; post: after it (pre * O0).
+// w0/w1: eye 0's and eye 1's windows, l t r b.
+void RegisterOrthoPair( const VMatrix& pre, const VMatrix& post, const double* w0, const double* w1 )
+{
+	if ( w0[0] == w1[0] && w0[1] == w1[1] && w0[2] == w1[2] && w0[3] == w1[3] )
+		return;     // same window in both eyes: the identity is already right
+
+	for ( unsigned int i = 0; i < g_spOverrideCount; ++i )
+		if ( memcmp( g_spOverrides[i].Match, &post, sizeof( g_spOverrides[i].Match ) ) == 0 )
+			return;
+
+	if ( g_spOverrideCount >= kStereoMaxOverrides )
+	{
+		++g_spOverrideDropped;
+		return;
+	}
+
+	double P[4][4], Pre[4][4], PreInv[4][4], O0[4][4], O1[4][4], P1[4][4], PInv[4][4], D[4][4];
+	for ( int i = 0; i < 4; ++i )
+		for ( int j = 0; j < 4; ++j )
+		{
+			P[i][j] = post.m[i][j];
+			Pre[i][j] = pre.m[i][j];
+		}
+	if ( !InvertMatrix4( Pre, PreInv ) || !InvertMatrix4( P, PInv ) )
+		return;
+	MulMatrix4( PreInv, P, O0 );
+
+	// The ortho's x scale goes as 1/width and its left edge lands on the same
+	// clip value whatever the window; the same for y with the top edge. That
+	// gives eye 1's ortho from eye 0's without knowing the engine's sign
+	// conventions.
+	const double width0 = w0[2] - w0[0], width1 = w1[2] - w1[0];
+	const double height0 = w0[3] - w0[1], height1 = w1[3] - w1[1];
+	if ( fabs( width1 ) < 1e-9 || fabs( height1 ) < 1e-9 )
+		return;
+	memcpy( O1, O0, sizeof( O1 ) );
+	O1[0][0] = O0[0][0] * width0 / width1;
+	O1[0][3] = O0[0][0] * w0[0] + O0[0][3] - O1[0][0] * w1[0];
+	O1[1][1] = O0[1][1] * height0 / height1;
+	O1[1][3] = O0[1][1] * w0[1] + O0[1][3] - O1[1][1] * w1[1];
+
+	MulMatrix4( Pre, O1, P1 );
+	MulMatrix4( P1, PInv, D );
+
+	D3D9StereoOverride& o = g_spOverrides[g_spOverrideCount++];
+	memcpy( o.Match, &post, sizeof( o.Match ) );
+	for ( int i = 0; i < 4; ++i )
+		for ( int j = 0; j < 4; ++j )
+			o.Delta[i * 4 + j] = (float)D[i][j];
+}
+
+// Whether an Ortho call now applies to the projection matrix. ReissueHudOrtho
+// selects it through the ORIGINAL MatrixMode, which g_matrixMode never sees.
+bool OrthoOnProjection()
+{
+	return g_matrixMode == 1 /* MATERIAL_PROJECTION */ || g_orthoReissue;
+}
+
+void CallOrtho( void* thisptr, void* edx, double l, double t, double r, double b, double zn, double zf )
+{
+	if ( g_orthoDryRun )
+	{
+		g_orthoDryHit = true;
+		g_orthoDryWin[0] = l;
+		g_orthoDryWin[1] = t;
+		g_orthoDryWin[2] = r;
+		g_orthoDryWin[3] = b;
+		return;
+	}
+	if ( g_orthoPairPending && OrthoOnProjection() )
+	{
+		g_orthoPairPending = false;
+		VMatrix pre, post;
+		VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( thisptr, 1, &pre );
+		g_originalOrtho( thisptr, edx, l, t, r, b, zn, zf );
+		VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( thisptr, 1, &post );
+		const double w0[4] = { l, t, r, b };
+		RegisterOrthoPair( pre, post, w0, g_orthoDryWin );
+		return;
+	}
+	g_originalOrtho( thisptr, edx, l, t, r, b, zn, zf );
+}
+
+void OrthoBody( void* thisptr, void* edx, double left, double top,
+				double right, double bottom, double zNear, double zFar );
+
 void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 							  double right, double bottom, double zNear, double zFar )
 {
-	InterlockedIncrement( &g_countOrtho );
+	g_orthoPairPending = false;
+	if ( g_stereo.SinglePassRecording() && g_stereo.InEyePass() && g_stereo.CurrentEye() == 0 &&
+		 !g_inOurLoad && !g_stereo.InScopePass() && OrthoOnProjection() )
+	{
+		g_orthoDryRun = true;
+		g_orthoDryHit = false;
+		g_stereo.SetCurrentEyeForDryRun( 1 );
+		OrthoBody( thisptr, edx, left, top, right, bottom, zNear, zFar );
+		g_stereo.SetCurrentEyeForDryRun( 0 );
+		g_orthoDryRun = false;
+		g_orthoPairPending = g_orthoDryHit;
+	}
+	OrthoBody( thisptr, edx, left, top, right, bottom, zNear, zFar );
+	g_orthoPairPending = false;
+}
+
+void OrthoBody( void* thisptr, void* edx, double left, double top,
+				double right, double bottom, double zNear, double zFar )
+{
+	if ( !g_orthoReissue && !g_orthoDryRun )
+		InterlockedIncrement( &g_countOrtho );
 
 	// Cleared for EVERY ortho, before deciding which kind this is. A menu ortho
 	// followed by a HUD ortho would otherwise leave the flag set across draws
 	// that are not the menu's.
-	Probe().SetMenuProjection( false );
-	Probe().NoteOrthoCall();
+	if ( !g_orthoDryRun )
+	{
+		Probe().SetMenuProjection( false );
+		Probe().NoteOrthoCall();
+	}
 
 	// ---- MENUS GET CONVERGENCE, BUT NEVER THE ANCHOR ----------------------
 	//
@@ -1158,13 +1464,43 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 	// "too close to be visible" report.
 	//
 	// So: converge menus, never anchor them.
-	const bool inMenu = g_cursorVisible;
-	if ( !inMenu )
+	// The scope's view is the world only: the HUD drawn into it showed up
+	// inside the scope (reported 2026-12-21). Its 2D draws get a window moved
+	// clear of the screen, so they are clipped away.
+	if ( g_stereo.InScopePass() )
+	{
+		const double w = right - left;
+		CallOrtho( thisptr, edx, left + 4.0 * w, top, right + 4.0 * w, bottom, zNear, zFar );
+		return;
+	}
+
+	{
+	const bool inMenu0 = g_cursorVisible;
+	if ( !inMenu0 && !g_orthoReissue && !g_orthoDryRun )
 	{
 		NoteGameOrtho( left, top, right, bottom, zNear, zFar );
 		if ( g_stereo.InEyePass() && !g_inOurLoad )
 			InterlockedIncrement( &g_orthoCallsThisPass );
 	}
+	// A HUD-sized window in an eye pass: remembered for re-routing, with the
+	// projection it starts from.
+	if ( !inMenu0 && !g_orthoReissue && !g_orthoDryRun && g_stereo.InEyePass() && !g_inOurLoad && right - left > 2.0 &&
+		 g_stereo.PanelRoutingActive() )
+	{
+		g_hudOrtho.valid = true;
+		g_hudOrtho.ms = thisptr;
+		g_hudOrtho.l = left;
+		g_hudOrtho.t = top;
+		g_hudOrtho.r = right;
+		g_hudOrtho.b = bottom;
+		g_hudOrtho.zn = zNear;
+		g_hudOrtho.zf = zFar;
+		VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( thisptr, 1, &g_hudOrtho.pre );
+	}
+	}
+	const bool inMenu = g_cursorVisible;
+	if ( inMenu && g_orthoDryRun )
+		return;     // single-pass is never used in menus; nothing to predict
 	if ( inMenu )
 	{
 		NoteMenuOrtho( left, top, right, bottom );
@@ -1182,16 +1518,16 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 
 	if ( g_inOurLoad || !g_stereo.InEyePass() || convergence == 0.0f )
 	{
-		if ( inMenu )
+		if ( inMenu && !g_orthoDryRun )
 			InterlockedIncrement( &g_countOrthoSkippedForMenu );
-		g_originalOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
+		CallOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
 		return;
 	}
 
 	const EyeParams& eye = g_stereo.CurrentEyeParams();
 	if ( !eye.valid )
 	{
-		g_originalOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
+		CallOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
 		return;
 	}
 
@@ -1205,7 +1541,7 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 	const float span = r - l;
 	if ( span <= 0.0001f )
 	{
-		g_originalOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
+		CallOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
 		return;
 	}
 
@@ -1234,6 +1570,73 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 	// Both routes move the panel, which is what breaks hit-testing -- and both
 	// are safe only because the pointer is handed the resulting placement and
 	// inverts it. NoteHudPlacement below is what carries it across.
+	// ---- routed elements -------------------------------------------------
+	// The 1x1 window is screen-space effects (fades, flashes, overlays), and the
+	// full-view route is the damage / zoom overlays: both cover the whole eye,
+	// untouched -- any shift would leave a strip of the view uncovered.
+	if ( !inMenu && g_stereo.PanelRoutingActive() )
+	{
+		// The engine's screen fade (heal / hurt / drown tints, env_fade) sets
+		// its own window with a near plane of -99999; vgui's is -1.
+		const bool tiny = ( ( right - left ) <= 2.0 && ( bottom - top ) <= 2.0 ) || zNear <= -9999.0;
+		if ( tiny || g_hudRoute == kRouteFullView )
+		{
+			if ( tiny && !g_orthoDryRun )
+				++g_tinyUntouched;
+			CallOrtho( thisptr, edx, left, top, right, bottom, zNear, zFar );
+			if ( !tiny && !g_orthoReissue && !g_orthoDryRun )
+				VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( thisptr, 1, &g_hudOrtho.post );
+			return;
+		}
+		Vector cf, cr, cu;
+		if ( g_hudRoute == kRouteRadio && g_stereo.HeadBasis( cf, cr, cu ) )
+		{
+			// Up and to the left of the view, following the head.
+			const float al = g_stereo.m_radioLeft * 0.01745329f;
+			const float au = g_stereo.m_radioUp * 0.01745329f;
+			const float dist = g_stereo.CaptionDistance();
+			const float ca = cosf( au ) * cosf( al ), cl = cosf( au ) * sinf( al ), cuu = sinf( au );
+			const Vector v = { ( cf.x * ca - cr.x * cl + cu.x * cuu ) * dist,
+							   ( cf.y * ca - cr.y * cl + cu.y * cuu ) * dist,
+							   ( cf.z * ca - cr.z * cl + cu.z * cuu ) * dist };
+			float fx, fy;
+			if ( HeadVectorToFraction( v, cf, cr, cu, eye, l, r, t, b, fx, fy ) )
+			{
+				const float s = g_stereo.m_radioSize > 0.05f ? g_stereo.m_radioSize : 0.05f;
+				const double w = ( right - left ) / s;
+				const double h = ( bottom - top ) / s;
+				const double nl = g_captionCx - fx * w;
+				const double nt = g_captionCy - fy * h;
+				CallOrtho( thisptr, edx, nl, nt, nl + w, nt + h, zNear, zFar );
+				return;
+			}
+		}
+		if ( ( g_hudRoute == kRouteCaption || g_hudRoute == kRouteHint ) &&
+			 g_stereo.HeadBasis( cf, cr, cu ) )
+		{
+			const float down = g_hudRoute == kRouteHint
+								   ? g_stereo.CaptionDown() - g_stereo.HintAbove()
+								   : g_stereo.CaptionDown();
+			const float a = down * 0.01745329f;
+			const float dist = g_stereo.CaptionDistance();
+			const Vector v = { ( cf.x * cosf( a ) - cu.x * sinf( a ) ) * dist,
+							   ( cf.y * cosf( a ) - cu.y * sinf( a ) ) * dist,
+							   ( cf.z * cosf( a ) - cu.z * sinf( a ) ) * dist };
+			float fx, fy;
+			if ( HeadVectorToFraction( v, cf, cr, cu, eye, l, r, t, b, fx, fy ) )
+			{
+				const float s0 = g_hudRoute == kRouteHint ? g_stereo.m_hintSize : g_stereo.CaptionSize();
+				const float s = s0 > 0.05f ? s0 : 0.05f;
+				const double w = ( right - left ) / s;
+				const double h = ( bottom - top ) / s;
+				const double nl = g_captionCx - fx * w;
+				const double nt = g_captionCy - fy * h;
+				CallOrtho( thisptr, edx, nl, nt, nl + w, nt + h, zNear, zFar );
+				return;
+			}
+		}
+	}
+
 	bool haveAnchor = false;
 	if ( inMenu )
 	{
@@ -1245,6 +1648,20 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 			  g_stereo.HudAnchor( anchor, hf, hr, hu ) )
 	{
 		haveAnchor = true;
+	}
+
+	if ( haveAnchor && !inMenu && g_stereo.HudDepth() > 1.0f )
+	{
+		// Same direction from the head, nearer: only the two eyes' parallax
+		// changes, so the panel reads at gun distance instead of behind it.
+		const float len = sqrtf( anchor.x * anchor.x + anchor.y * anchor.y + anchor.z * anchor.z );
+		if ( len > 1.0f )
+		{
+			const float k = g_stereo.HudDepth() / len;
+			anchor.x *= k;
+			anchor.y *= k;
+			anchor.z *= k;
+		}
 	}
 
 	if ( haveAnchor )
@@ -1278,8 +1695,27 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 			{
 				// A margin, not 0..1: the HUD has width, so pinning its CENTRE to
 				// the edge still pushes half of it off screen.
-				fx = fx < 0.15f ? 0.15f : ( fx > 0.85f ? 0.85f : fx );
-				fy = fy < 0.15f ? 0.15f : ( fy > 0.85f ? 0.85f : fy );
+				//
+				// Clamped as seen from the HEAD, then both eyes moved by the same
+				// amount. Clamping each eye on its own gave both the same screen
+				// position once pinned -- no disparity, so the panel fell apart
+				// into two images looking down (reported 2026-12-21).
+				const float hdepth = anchor.x * hf.x + anchor.y * hf.y + anchor.z * hf.z;
+				if ( hdepth > 1.0f )
+				{
+					const float hx = ( sx * ( anchor.x * hr.x + anchor.y * hr.y + anchor.z * hr.z ) /
+										   hdepth -
+									   l ) /
+									 span;
+					const float hy = ( sy * ( anchor.x * hu.x + anchor.y * hu.y + anchor.z * hu.z ) /
+										   hdepth -
+									   t ) /
+									 spanY;
+					const float cx = hx < 0.15f ? 0.15f : ( hx > 0.85f ? 0.85f : hx );
+					const float cy = hy < 0.15f ? 0.15f : ( hy > 0.85f ? 0.85f : hy );
+					fx += cx - hx;
+					fy += cy - hy;
+				}
 			}
 
 			// Position AND scale in one, by choosing the ortho window outright
@@ -1306,9 +1742,12 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 			const double nl = cx - fx * w;
 			const double nt = cy - fy * h;
 
-			g_stereo.NoteHudPlacement( fx, fy );
-			InterlockedIncrement( &g_countOrthoShifted );
-			g_originalOrtho( thisptr, edx, nl, nt, nl + w, nt + h, zNear, zFar );
+			if ( !g_orthoReissue && !g_orthoDryRun )
+				g_stereo.NoteHudPlacement( fx, fy );
+			if ( !g_orthoDryRun ) InterlockedIncrement( &g_countOrthoShifted );
+			CallOrtho( thisptr, edx, nl, nt, nl + w, nt + h, zNear, zFar );
+			if ( !inMenu && !g_orthoReissue && !g_orthoDryRun && g_hudOrtho.valid && g_hudOrtho.ms == thisptr )
+				VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( thisptr, 1, &g_hudOrtho.post );
 			return;
 		}
 	}
@@ -1324,17 +1763,234 @@ void __fastcall Detour_Ortho( void* thisptr, void* edx, double left, double top,
 		const double mh = ( bottom - top ) / mscale;
 		const double mcx = ( left + right ) * 0.5;
 		const double mcy = ( top + bottom ) * 0.5;
-		InterlockedIncrement( &g_countOrthoShifted );
-		g_originalOrtho( thisptr, edx,
+		if ( !g_orthoDryRun ) InterlockedIncrement( &g_countOrthoShifted );
+		CallOrtho( thisptr, edx,
 						 mcx - mw * 0.5 + shiftX, mcy - mh * 0.5 + shiftY,
 						 mcx + mw * 0.5 + shiftX, mcy + mh * 0.5 + shiftY,
 						 zNear, zFar );
 		return;
 	}
 
-	InterlockedIncrement( &g_countOrthoShifted );
-	g_originalOrtho( thisptr, edx, left + shiftX, top + shiftY,
+	if ( !g_orthoDryRun ) InterlockedIncrement( &g_countOrthoShifted );
+	CallOrtho( thisptr, edx, left + shiftX, top + shiftY,
 			 right + shiftX, bottom + shiftY, zNear, zFar );
+	if ( !inMenu && !g_orthoReissue && !g_orthoDryRun && g_hudOrtho.valid && g_hudOrtho.ms == thisptr )
+		VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( thisptr, 1, &g_hudOrtho.post );
+}
+
+bool HeadVectorToFraction( const Vector& v, const Vector& hf, const Vector& hr, const Vector& hu,
+						   const EyeParams& eye, float l, float r, float t, float b, float& fx,
+						   float& fy )
+{
+	const float ex = hr.x * eye.offsetRight + hu.x * eye.offsetUp - hf.x * eye.offsetBack;
+	const float ey = hr.y * eye.offsetRight + hu.y * eye.offsetUp - hf.y * eye.offsetBack;
+	const float ez = hr.z * eye.offsetRight + hu.z * eye.offsetUp - hf.z * eye.offsetBack;
+	const float ax = v.x - ex, ay = v.y - ey, az = v.z - ez;
+	const float depth = ax * hf.x + ay * hf.y + az * hf.z;
+	const float span = r - l, spanY = b - t;
+	if ( depth <= 1.0f || span <= 0.0001f || spanY == 0.0f )
+		return false;
+	const float sx = g_stereo.HudInvertX() ? -1.0f : 1.0f;
+	const float sy = g_stereo.HudInvertY() ? 1.0f : -1.0f;
+	const float tanX = sx * ( ax * hr.x + ay * hr.y + az * hr.z ) / depth;
+	const float tanY = sy * ( ax * hu.x + ay * hu.y + az * hu.z ) / depth;
+	fx = ( tanX - l ) / span;
+	fy = ( tanY - t ) / spanY;
+	return true;
+}
+
+// ---- the panel hook ----------------------------------------------------------
+//
+// vgui2.dll's VPanelWrapper (VGUI_Panel009), read off its RTTI vtable and
+// disassembled (2026-12-21): slot 40 forwards to the client panel's
+// PaintTraverse(forceRepaint, allowForce) -- IClientPanel +0x0C, between Think
+// (+4, slot 38), ApplySchemeSettings (+8, 39) and Repaint (+0x10, 41) -- and
+// 35 / 36 call VPanel +0x84 / +0x88: GetName / GetClassName. 10 is GetAbsPos
+// and 5 GetSize (two out-ints each). Installed only if every one of those
+// slots holds exactly the function seen at that address, so a different
+// vgui2.dll leaves this off rather than guessing.
+namespace panel_slot {
+constexpr int kSetSize = 4, kGetSize = 5, kGetAbsPos = 10, kGetName = 35, kPaintTraverse = 40;
+constexpr unsigned int kRvaSetSize = 0x23a30, kRvaGetSize = 0x23a50, kRvaGetAbsPos = 0x23ae0,
+					   kRvaGetName = 0x23ce0, kRvaPaintTraverse = 0x23dd0;
+}
+using PaintTraverseFn = void( __fastcall* )( void* thisptr, void* edx, unsigned int vpanel,
+											bool forceRepaint, bool allowForce );
+PaintTraverseFn g_originalPaintTraverse = nullptr;
+VTableHook g_paintTraverseHook;
+void* g_ipanel = nullptr;
+bool g_panelRoutingLive = false;
+bool g_panelRoutingRefused = false;
+
+enum PanelAction
+{
+	kPanelPlain = 0,
+	kPanelFullView,
+	kPanelCaption,
+	kPanelStatus,   // vanilla health / ammo / timers / pickups
+	kPanelHint,
+	kPanelRadio,    // the radio caller's portrait
+	kPanelHitDirection,   // whole view; hidden in Hardcore
+};
+struct PanelCacheEntry
+{
+	unsigned int vpanel;
+	unsigned char action;
+};
+PanelCacheEntry g_panelCache[1024];
+int g_panelCacheCount = 0;
+
+int ClassifyPanel( unsigned int vpanel )
+{
+	for ( int i = 0; i < g_panelCacheCount; ++i )
+		if ( g_panelCache[i].vpanel == vpanel )
+			return g_panelCache[i].action;
+	const char* name = VCall<panel_slot::kGetName, const char*, unsigned int>( g_ipanel, vpanel );
+	int action = kPanelPlain;
+	if ( name )
+	{
+		static const char* full[] = { "HudPoisonDamageIndicator", "HudZoom",
+									  "HudBloodSplat" };
+		static const char* status[] = { "HudHealth",	  "HudAmmo",		 "HudAmmoSecondary",
+										"HudGrenades",	  "HudPoisonTimer",	 "HudBreathTimer",
+										"HudHistoryResource" };
+		for ( const char* n : full )
+			if ( strcmp( name, n ) == 0 )
+				action = kPanelFullView;
+		for ( const char* n : status )
+			if ( strcmp( name, n ) == 0 )
+				action = kPanelStatus;
+		if ( strcmp( name, "HudDamageIndicator" ) == 0 )
+			action = kPanelHitDirection;
+		if ( strcmp( name, "HudCloseCaption" ) == 0 )
+			action = kPanelCaption;
+		if ( strcmp( name, "HudHintDisplay" ) == 0 )
+			action = kPanelHint;
+		if ( strcmp( name, "HudPoliceRadio" ) == 0 )
+			action = kPanelRadio;
+		if ( action != kPanelPlain )
+			Log( "hud routing: panel %s -> %s", name,
+				 action == kPanelFullView ? "whole view"
+				 : action == kPanelCaption ? "caption placement"
+				 : action == kPanelHint	   ? "hint placement (above the captions)"
+				 : action == kPanelHitDirection ? "whole view (hidden in Hardcore)"
+				 : action == kPanelRadio   ? "radio caller placement (top left of the view)"
+										   : "hidden in the VR HUD styles" );
+		else if ( g_hudOrtho.valid )
+		{
+			// Anything else the size of the whole screen is probably an overlay
+			// that should cover the view: say so, so it can be added.
+			int w = 0, h = 0;
+			VCall<panel_slot::kGetSize, void, unsigned int, int&, int&>( g_ipanel, vpanel, w, h );
+			if ( w >= ( g_hudOrtho.r - g_hudOrtho.l ) * 0.8 && h >= ( g_hudOrtho.b - g_hudOrtho.t ) * 0.8 )
+				Log( "hud routing: panel %s is %dx%d, screen-sized and NOT routed (stays with the "
+					 "HUD panel)", name, w, h );
+		}
+	}
+	if ( g_panelCacheCount < (int)( sizeof( g_panelCache ) / sizeof( g_panelCache[0] ) ) )
+		g_panelCache[g_panelCacheCount++] = { vpanel, (unsigned char)action };
+	return action;
+}
+
+// Puts the HUD projection into `route` for what paints next.
+bool ReissueHudOrtho( int route )
+{
+	if ( !g_hudOrtho.valid || !g_stereo.InEyePass() || g_stereo.InScopePass() || g_cursorVisible || !g_originalOrtho ||
+		 !g_originalMatrixMode || !g_originalLoadMatrix )
+		return false;
+	void* ms = g_hudOrtho.ms;
+	g_originalMatrixMode( ms, nullptr, 1 /* MATERIAL_PROJECTION */ );
+	if ( route == kRouteNormal )
+		g_originalLoadMatrix( ms, nullptr, &g_hudOrtho.post );
+	else
+	{
+		g_originalLoadMatrix( ms, nullptr, &g_hudOrtho.pre );
+		const int prevRoute = g_hudRoute;
+		g_hudRoute = route;
+		g_orthoReissue = true;
+		Detour_Ortho( ms, nullptr, g_hudOrtho.l, g_hudOrtho.t, g_hudOrtho.r, g_hudOrtho.b,
+					  g_hudOrtho.zn, g_hudOrtho.zf );
+		g_orthoReissue = false;
+		g_hudRoute = prevRoute;
+	}
+	g_originalMatrixMode( ms, nullptr, g_matrixMode );
+	return true;
+}
+
+StereoRenderer::PanelFilterFn g_panelFilter = nullptr;
+
+void __fastcall Detour_PaintTraverse( void* thisptr, void* edx, unsigned int vpanel,
+									  bool forceRepaint, bool allowForce )
+{
+	if ( g_panelRoutingLive && g_panelFilter && vpanel && g_stereo.InEyePass() &&
+		 g_panelFilter( vpanel ) )
+		return;
+	if ( !g_panelRoutingLive || g_cursorVisible || !vpanel )
+	{
+		g_originalPaintTraverse( thisptr, edx, vpanel, forceRepaint, allowForce );
+		return;
+	}
+	int action = ClassifyPanel( vpanel );
+	if ( ( action == kPanelStatus && g_stereo.HideVanillaStatus() ) ||
+		 ( action == kPanelHitDirection && g_stereo.HideHitDirection() ) )
+	{
+		++g_routeHidden;
+		return;
+	}
+	if ( action == kPanelHitDirection )
+		action = kPanelFullView;
+	if ( action == kPanelFullView || action == kPanelCaption || action == kPanelHint ||
+		 action == kPanelRadio )
+	{
+		// The projection now must be the one recorded, or something else owns
+		// it and this element is left alone.
+		VMatrix cur;
+		bool ours = g_hudOrtho.valid && g_stereo.InEyePass();
+		if ( ours )
+		{
+			VCall<matsys_slot::kGetMatrixVMatrix, void, int, VMatrix*>( g_hudOrtho.ms, 1, &cur );
+			ours = memcmp( &cur, &g_hudOrtho.post, sizeof( VMatrix ) ) == 0;
+		}
+		if ( ours && ( action == kPanelCaption || action == kPanelHint || action == kPanelRadio ) )
+		{
+			int x = 0, y = 0, w = 0, h = 0;
+			VCall<panel_slot::kGetAbsPos, void, unsigned int, int&, int&>( g_ipanel, vpanel, x, y );
+			VCall<panel_slot::kGetSize, void, unsigned int, int&, int&>( g_ipanel, vpanel, w, h );
+			// The game's caption font is a fixed 18 px -- under 1% of a headset
+			// render. Scaling the box up enough to read made it wider than the
+			// view, so the box itself is narrowed first: its text wraps to it.
+			if ( action == kPanelCaption && w > 0 && h > 0 )
+			{
+				const float s = g_stereo.CaptionSize() > 0.05f ? g_stereo.CaptionSize() : 0.05f;
+				const int wantW = (int)( g_stereo.CaptionWidth() * ( g_hudOrtho.r - g_hudOrtho.l ) / s );
+				const int wantH = (int)( 0.30 * ( g_hudOrtho.b - g_hudOrtho.t ) / s );
+				if ( wantW > 64 && wantH > 32 && ( abs( wantW - w ) > 2 || abs( wantH - h ) > 2 ) )
+				{
+					VCall<panel_slot::kSetSize, void, unsigned int, int, int>( g_ipanel, vpanel, wantW,
+																			  wantH );
+					w = wantW;
+					h = wantH;
+				}
+			}
+			ours = w > 0 && h > 0 && w <= g_hudOrtho.r - g_hudOrtho.l + 1 &&
+				   h <= g_hudOrtho.b - g_hudOrtho.t + 1;
+			g_captionCx = x + w * 0.5f;
+			g_captionCy = y + h * 0.5f;
+		}
+		const int route = action == kPanelFullView ? kRouteFullView
+						  : action == kPanelHint   ? kRouteHint
+						  : action == kPanelRadio  ? kRouteRadio
+												   : kRouteCaption;
+		if ( ours && ReissueHudOrtho( route ) )
+		{
+			++( action == kPanelFullView ? g_routeFull : g_routeCaption );
+			g_originalPaintTraverse( thisptr, edx, vpanel, forceRepaint, allowForce );
+			ReissueHudOrtho( kRouteNormal );
+			return;
+		}
+		++g_routeSkipped;
+	}
+	g_originalPaintTraverse( thisptr, edx, vpanel, forceRepaint, allowForce );
 }
 
 //-----------------------------------------------------------------------------
@@ -1464,6 +2120,79 @@ StereoRenderer& Stereo()
 // file's anonymous namespace, and a class member cannot be defined inside
 // one. It can still SEE it from anywhere later in the same file.
 void StereoRenderer::SetMaterialTrace( bool on ) { g_materialTrace = on; }
+
+bool StereoRenderer::PanelRoutingActive() const { return g_panelRoutingLive; }
+
+void* StereoRenderer::VguiPanel() const { return g_panelRoutingLive ? g_ipanel : nullptr; }
+void StereoRenderer::SetPanelFilter( PanelFilterFn fn ) { g_panelFilter = fn; }
+
+bool StereoRenderer::EyeProjection( int eye, float zNear, float zFar, float ( &out )[4][4] ) const
+{
+	float l, r, t, b;
+	if ( !EyeFrustumExtents( eye, l, r, t, b ) )
+		return false;
+	VMatrix p;
+	BuildProjection( l, r, t, b, zNear, zFar, p );
+	memcpy( out, p.m, sizeof( out ) );
+	return true;
+}
+
+bool StereoRenderer::InstallPanelRouting()
+{
+	if ( g_panelRoutingLive || g_panelRoutingRefused || !m_panelRouting )
+		return g_panelRoutingLive;
+	HMODULE vgui = GetModuleHandleA( "vgui2.dll" );
+	if ( !vgui )
+		return false;
+	void* ip = GetInterface( "vgui2.dll", "VGUI_Panel009" );
+	if ( !ip )
+		return false;
+	const uintptr_t base = (uintptr_t)vgui;
+	void** vt = *reinterpret_cast<void***>( ip );
+	const struct
+	{
+		int slot;
+		unsigned int rva;
+	} want[] = { { panel_slot::kSetSize, panel_slot::kRvaSetSize },
+				 { panel_slot::kGetSize, panel_slot::kRvaGetSize },
+				 { panel_slot::kGetAbsPos, panel_slot::kRvaGetAbsPos },
+				 { panel_slot::kGetName, panel_slot::kRvaGetName },
+				 { panel_slot::kPaintTraverse, panel_slot::kRvaPaintTraverse } };
+	for ( const auto& w : want )
+	{
+		const uintptr_t got = (uintptr_t)vt[w.slot] - base;
+		if ( got != w.rva )
+		{
+			g_panelRoutingRefused = true;
+			LogWarn( "hud routing: OFF -- VGUI_Panel009 slot %d is at +%#x, expected +%#x (a "
+					 "different vgui2.dll). The game's HUD stays one panel.",
+					 w.slot, (unsigned int)got, w.rva );
+			return false;
+		}
+	}
+	g_ipanel = ip;
+	g_originalPaintTraverse = reinterpret_cast<PaintTraverseFn>(
+		g_paintTraverseHook.Install( ip, panel_slot::kPaintTraverse, &Detour_PaintTraverse ) );
+	if ( !g_originalPaintTraverse )
+	{
+		g_panelRoutingRefused = true;
+		LogWarn( "hud routing: OFF -- could not hook PaintTraverse" );
+		return false;
+	}
+	g_panelRoutingLive = true;
+	Log( "hud routing: ON -- VGUI_Panel009 slots proved byte-exact; damage / zoom overlays and "
+		 "screen effects cover the whole view, captions placed on their own" );
+	return true;
+}
+
+void StereoRenderer::LogPanelRouting() const
+{
+	Log( "hud routing: %s | whole-view paints %u, caption paints %u, hidden %u, skipped %u, "
+		 "screen-effect windows left untouched %u | captions %.0f deg down, size %.2f",
+		 g_panelRoutingLive ? "ON" : ( g_panelRoutingRefused ? "REFUSED" : "off" ), g_routeFull,
+		 g_routeCaption, g_routeHidden, g_routeSkipped, g_tinyUntouched, m_captionDown,
+		 m_captionSize );
+}
 
 bool StereoRenderer::InstallMatrixHooks( void* materialSystem )
 {
@@ -1642,8 +2371,386 @@ void StereoRenderer::Shutdown()
 	m_ready = false;
 }
 
+// The scope pass's own clock (NowMs lives in an anonymous namespace further down).
+static double ScopeNowMs()
+{
+	LARGE_INTEGER f, c;
+	QueryPerformanceFrequency( &f );
+	QueryPerformanceCounter( &c );
+	return 1000.0 * (double)c.QuadPart / (double)f.QuadPart;
+}
+
+// The scope pass's resources: a resolved copy of the backbuffer (it is
+// multisampled, and a multisampled StretchRect cannot crop) and the square
+// texture the scope draws.
+static IDirect3DSurface9* g_scopeResolve = nullptr;
+static IDirect3DTexture9* g_scopeTex = nullptr;
+static UINT g_scopeTexSize = 0;
+
+static void ReleaseScope()
+{
+	if ( g_scopeResolve ) { g_scopeResolve->Release(); g_scopeResolve = nullptr; }
+	if ( g_scopeTex ) { g_scopeTex->Release(); g_scopeTex = nullptr; }
+	g_scopeTexSize = 0;
+}
+
+IDirect3DTexture9* StereoRenderer::ScopeTexture() const { return g_scopeTex; }
+
+//-----------------------------------------------------------------------------
+// Single-pass stereo: what eye 1's replay needs to know about this frame.
+//-----------------------------------------------------------------------------
+namespace {
+
+// Source's AngleMatrix, rotation only: columns are forward, left, up.
+void SpAngleMatrix( const QAngle& a, double m[3][3] )
+{
+	const double d2r = 3.14159265358979323846 / 180.0;
+	const double sp = sin( a.x * d2r ), cp = cos( a.x * d2r );
+	const double sy = sin( a.y * d2r ), cy = cos( a.y * d2r );
+	const double sr = sin( a.z * d2r ), cr = cos( a.z * d2r );
+	m[0][0] = cp * cy;
+	m[1][0] = cp * sy;
+	m[2][0] = -sp;
+	m[0][1] = sr * sp * cy - cr * sy;
+	m[1][1] = sr * sp * sy + cr * cy;
+	m[2][1] = sr * cp;
+	m[0][2] = cr * sp * cy + sr * sy;
+	m[1][2] = cr * sp * sy - sr * cy;
+	m[2][2] = cr * cp;
+}
+
+void SpMul3( const double a[3][3], const double b[3][3], double out[3][3] )
+{
+	for ( int i = 0; i < 3; ++i )
+		for ( int j = 0; j < 3; ++j )
+			out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+}
+
+void SpTranspose3( const double a[3][3], double out[3][3] )
+{
+	for ( int i = 0; i < 3; ++i )
+		for ( int j = 0; j < 3; ++j )
+			out[i][j] = a[j][i];
+}
+
+void SpStore( const VMatrix& m, float* out )
+{
+	for ( int i = 0; i < 4; ++i )
+		for ( int j = 0; j < 4; ++j )
+			out[i * 4 + j] = m.m[i][j];
+}
+
+} // namespace
+
+bool StereoRenderer::BuildStereoFrame( const CViewSetup& base, D3D9StereoFrameDesc& desc )
+{
+	memset( &desc, 0, sizeof( desc ) );
+	if ( !m_vr )
+		return false;
+	const EyeParams& e0 = m_vr->GetEyeParams( 0 );
+	const EyeParams& e1 = m_vr->GetEyeParams( 1 );
+	if ( !e0.valid || !e1.valid )
+		return false;
+
+	// The two projections exactly as ApplyEyeProjection builds them. Eye 1's
+	// texture bounds are normally set there too, which eye 1 no longer reaches.
+	float l, r, t, b;
+	EyeBounds bounds;
+	VMatrix p0, p1;
+	ComputeEyeFrustum( e0, m_renderAspect, m_adjust[0], l, r, t, b, bounds );
+	BuildProjection( l, r, t, b, ZNear(), ZFar(), p0 );
+	ComputeEyeFrustum( e1, m_renderAspect, m_adjust[1], l, r, t, b, bounds );
+	BuildProjection( l, r, t, b, ZNear(), ZFar(), p1 );
+	SetEyeBounds( 1, bounds );
+	SpStore( p0, desc.Proj0 );
+	SpStore( p1, desc.Proj1 );
+
+	// The two eye cameras, as ApplyEyeToViewSetup places them.
+	CViewSetup v0 = base, v1 = base;
+	ApplyEyeToViewSetup( v0, base, 0 );
+	ApplyEyeToViewSetup( v1, base, 1 );
+
+	// D = V1 * V0^-1. The rotation of V0 is the engine's own when the main
+	// view's VIEW matrix was caught during the pass; eye 1's is that times the
+	// world-space turn from eye 0's angles to eye 1's, so no assumption about
+	// the engine's axis convention enters. The fallback assumes Source's
+	// (forward -> -z, left -> -x, up -> +y), and the heartbeat reports how far
+	// the two disagree whenever both are available.
+	double R0[3][3], R1[3][3], R1t[3][3], R0t[3][3], Rv0[3][3], align[3][3] = { { 0, -1, 0 }, { 0, 0, 1 }, { -1, 0, 0 } };
+	SpAngleMatrix( v0.angles, R0 );
+	SpAngleMatrix( v1.angles, R1 );
+	SpTranspose3( R1, R1t );
+	SpTranspose3( R0, R0t );
+	double RvGuess[3][3];
+	SpMul3( align, R0t, RvGuess );
+	if ( g_spHaveView0 )
+	{
+		double err = 0.0;
+		for ( int i = 0; i < 3; ++i )
+			for ( int j = 0; j < 3; ++j )
+			{
+				Rv0[i][j] = g_spView0.m[i][j];
+				const double d = fabs( Rv0[i][j] - RvGuess[i][j] );
+				if ( d > err )
+					err = d;
+			}
+		m_spViewCheckErr = err;
+		++m_spViewChecked;
+	}
+	else
+		memcpy( Rv0, RvGuess, sizeof( Rv0 ) );
+
+	double rel[3][3], Rv1[3][3], Rv0t[3][3], Drot[3][3];
+	SpMul3( R0, R1t, rel );
+	SpMul3( Rv0, rel, Rv1 );
+	SpTranspose3( Rv0, Rv0t );
+	SpMul3( Rv1, Rv0t, Drot );
+
+	const double dc[3] = { v0.origin.x - v1.origin.x, v0.origin.y - v1.origin.y, v0.origin.z - v1.origin.z };
+	double Dt[3];
+	for ( int i = 0; i < 3; ++i )
+		Dt[i] = Rv1[i][0] * dc[0] + Rv1[i][1] * dc[1] + Rv1[i][2] * dc[2];
+
+	for ( int i = 0; i < 3; ++i )
+	{
+		for ( int j = 0; j < 3; ++j )
+		{
+			desc.EyeDelta[i * 4 + j] = (float)Drot[i][j];
+			desc.SkyDelta[i * 4 + j] = (float)Drot[i][j];
+		}
+		desc.EyeDelta[i * 4 + 3] = (float)Dt[i];
+		// The 3D skybox is drawn at 1/scale: its camera moves 1/scale as far.
+		desc.SkyDelta[i * 4 + 3] = (float)( Dt[i] / m_spSkyScale );
+	}
+	desc.EyeDelta[15] = 1.0f;
+	desc.SkyDelta[15] = 1.0f;
+
+	desc.Origin0[0] = v0.origin.x;
+	desc.Origin0[1] = v0.origin.y;
+	desc.Origin0[2] = v0.origin.z;
+	desc.MainRadius = 2.0f;
+
+	// Eye 0's view rotation: the 3D skybox shares it, so a distant camera
+	// with any other rotation is not the skybox.
+	for ( int i = 0; i < 3; ++i )
+	{
+		for ( int j = 0; j < 3; ++j )
+			desc.View0[i * 4 + j] = (float)Rv0[i][j];
+		desc.View0[i * 4 + 3] = 0.0f;
+	}
+	desc.View0[15] = 1.0f;
+	desc.Flags |= kStereoFlagView0;
+
+	desc.OverrideCount = g_spOverrideCount;
+	memcpy( desc.Overrides, g_spOverrides, sizeof( D3D9StereoOverride ) * g_spOverrideCount );
+	return true;
+}
+
+// A replay that the d3d9.dll had to skip shows eye 1 a stale picture for one
+// frame. Logged each time; three of them and single-pass is turned off for the
+// rest of the run rather than risk a flickering eye.
+void StereoRenderer::CheckSinglePassHealth()
+{
+	if ( !m_spWanted || m_spBroken || !D3D9StereoAvailable() )
+		return;
+	D3D9StereoStats st = {};
+	if ( !D3D9StereoGetStats( st ) )
+		return;
+	m_spLastReplayed = st.Replayed;
+	if ( st.Failed > m_spLastFailed )
+	{
+		LogWarn( "single-pass: the d3d9.dll skipped %u replay(s) (total %u) -- eye 1 showed a "
+				 "stale picture. Last pass: %u commands, %u draws.",
+				 st.Failed - m_spLastFailed, st.Failed, st.LastCommands, st.LastDraws );
+		m_spLastFailed = st.Failed;
+		if ( st.Failed >= 3 )
+		{
+			m_spBroken = true;
+			LogError( "single-pass: turned OFF for the rest of this run after %u skipped "
+					  "replays; both eyes are rendered by the engine again.", st.Failed );
+		}
+	}
+}
+
+void StereoRenderer::LogSinglePass() const
+{
+	if ( !m_spWanted )
+		return;
+	D3D9StereoStats st = {};
+	const bool haveStats = D3D9StereoGetStats( st );
+	Log( "single-pass: %s | %u frames single-pass, %u not (menu, fallback), %u replay "
+		 "refusals | d3d9: recorded %u replayed %u skipped %u",
+		 m_spBroken ? "OFF (too many skipped replays)" : ( haveStats ? "on" : "UNAVAILABLE" ),
+		 m_spFrames, m_spFallbacks, m_spReplayErrors, st.Recorded, st.Replayed, st.Failed );
+	if ( !haveStats )
+		return;
+	Log( "single-pass: last pass %u commands | draws: %u to the eye (%u of them "
+		 "fixed-function, %u screen-space left alone), %u to other targets (unchanged) | "
+		 "views: %u = %u main + %u sky + %u HUD + %u left alone; %u of them view-space | "
+		 "table overflow %u | HUD windows %u (dropped %u). Per-view detail: "
+		 "SinEpisodes_laa_d3d9.log, 'D3D9 stereo'.",
+		 st.LastCommands, st.LastDraws, st.LastFixedFunc, st.LastPreTransformed,
+		 st.LastMonoDraws, st.LastViews, st.LastMain, st.LastSky, st.LastOverride,
+		 st.LastOther, st.LastViewSpace, st.Overflow, g_spOverrideCount, g_spOverrideDropped );
+	if ( m_spViewChecked > 0 )
+		Log( "single-pass: engine's eye-0 view rotation vs our model of it: max diff %.5f "
+			 "(%s)", m_spViewCheckErr,
+			 m_spViewCheckErr < 1e-3 ? "agree" : "DISAGREE -- the fallback axes are wrong, "
+			 "but the engine's own matrix is what is being used" );
+	else
+		Log( "single-pass: the main view's VIEW matrix was never caught -- eye 1 is "
+			 "derived from the assumed axes" );
+	if ( st.LastMain == 0 && st.LastViews > 0 )
+	{
+		const float* m = st.SampleOther;
+		Log( "single-pass: NO view was recognised as the main camera. First left alone:" );
+		for ( int i = 0; i < 4; ++i )
+			Log( "  [% .5f % .5f % .5f % .5f]", m[i * 4 + 0], m[i * 4 + 1], m[i * 4 + 2], m[i * 4 + 3] );
+	}
+	Log( "single-pass: material name cache %llu hits / %llu lookups, %u entries",
+		 g_materialNameHits, g_materialNameHits + g_materialNameMisses, g_materialNameCacheUsed );
+}
+
+void StereoRenderer::LogScope() const
+{
+	Log( "scope: %u pass(es) rendered, %u failed, avg %.1f ms | %u px, every %d frame(s), "
+		 "region %s",
+		 m_scopeRenders, m_scopeFails,
+		 m_scopeRenders ? m_scopeMsTotal / (double)m_scopeRenders : 0.0, g_scopeTexSize,
+		 m_scopeRate, m_passRect ? "scope-sized" : "whole frame" );
+}
+
+bool StereoRenderer::RenderScopePass( void ( *renderOnce )( void* ctx ), void* ctx,
+									  const CViewSetup& base )
+{
+	IDirect3DDevice9* device = D3D9Device();
+	if ( !device || !m_viewSetup )
+		return false;
+	const double t0 = ScopeNowMs();
+
+	// A symmetric narrow frustum, as wide as the backbuffer is; the middle
+	// square of it becomes the scope picture.
+	const float aspect = ( m_renderAspect > 0.0f ) ? m_renderAspect : 1.0f;
+	m_scopeParams = EyeParams();
+	m_scopeParams.tanLeft = -m_scopeTan * aspect;
+	m_scopeParams.tanRight = m_scopeTan * aspect;
+	m_scopeParams.tanTop = -m_scopeTan;
+	m_scopeParams.tanBottom = m_scopeTan;
+	m_scopeParams.valid = true;
+
+	// The engine's ortho count feeds the fade detector per eye pass; the scope
+	// pass must not add to the first eye's.
+	const long orthoBefore = InterlockedExchange( &g_orthoCallsThisPass, 0 );
+
+	// Only the scope's own square (widened to the backbuffer's aspect, so the
+	// engine's culling and our projection see the same shape as before) is
+	// rendered, at the top left; the rest of the frame is not touched. It used
+	// to render the whole eye-sized frame and keep a 768 square of it: ~10x the
+	// pixels, at 4x MSAA with per-sample shading.
+	IDirect3DSurface9* bb0 = nullptr;
+	UINT bbW = 0, bbH = 0;
+	if ( SUCCEEDED( device->GetBackBuffer( 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb0 ) ) && bb0 )
+	{
+		D3DSURFACE_DESC d0;
+		bb0->GetDesc( &d0 );
+		bbW = d0.Width;
+		bbH = d0.Height;
+		bb0->Release();
+	}
+	UINT regionH = (UINT)m_scopeRes;
+	if ( bbH && regionH > bbH )
+		regionH = bbH;
+	UINT regionW = (UINT)( regionH * aspect + 0.5f );
+	if ( bbW && regionW > bbW )
+		regionW = bbW;
+	vrect_t savedRect = {};
+	const bool shrink = m_passRect && bbW && bbH;
+	if ( shrink )
+	{
+		savedRect = *m_passRect;
+		m_passRect->x = 0;
+		m_passRect->y = 0;
+		m_passRect->width = (int)regionW;
+		m_passRect->height = (int)regionH;
+	}
+
+	ApplyEyeToViewSetup( *m_viewSetup, base, 0 );
+	m_viewSetup->origin = m_scopeOrigin;
+	m_viewSetup->m_vUnreflectedOrigin = m_scopeOrigin;
+	m_viewSetup->angles = m_scopeAngles;
+
+	m_scopePass = true;
+	m_inEyePass = true;
+	g_hudOrtho.valid = false;
+	g_menuOrthoDepthIndex = 0;
+	ClearOffsetHistory();
+	InterlockedExchange( &g_perspectiveThisPass, 0 );
+	renderOnce( ctx );
+	m_inEyePass = false;
+	m_scopePass = false;
+	InterlockedExchange( &g_orthoCallsThisPass, orthoBefore );
+	if ( shrink )
+		*m_passRect = savedRect;
+	const UINT texSize = shrink ? regionH : (UINT)m_scopeRes;
+
+	// Resolve, then crop the middle square into the scope texture.
+	bool ok = false;
+	IDirect3DSurface9* bb = nullptr;
+	if ( SUCCEEDED( device->GetBackBuffer( 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb ) ) && bb )
+	{
+		D3DSURFACE_DESC d;
+		bb->GetDesc( &d );
+		if ( g_scopeResolve )
+		{
+			D3DSURFACE_DESC rd;
+			g_scopeResolve->GetDesc( &rd );
+			if ( rd.Width != d.Width || rd.Height != d.Height || rd.Format != d.Format )
+				ReleaseScope();
+		}
+		if ( !g_scopeResolve )
+			device->CreateRenderTarget( d.Width, d.Height, d.Format, D3DMULTISAMPLE_NONE, 0, FALSE,
+										&g_scopeResolve, nullptr );
+		if ( g_scopeTex && g_scopeTexSize != texSize )
+		{
+			g_scopeTex->Release();
+			g_scopeTex = nullptr;
+		}
+		if ( g_scopeResolve && !g_scopeTex &&
+			 SUCCEEDED( device->CreateTexture( texSize, texSize, 1, D3DUSAGE_RENDERTARGET, d.Format,
+											   D3DPOOL_DEFAULT, &g_scopeTex, nullptr ) ) )
+			g_scopeTexSize = texSize;
+		IDirect3DSurface9* ts = nullptr;
+		if ( g_scopeResolve && g_scopeTex && SUCCEEDED( g_scopeTex->GetSurfaceLevel( 0, &ts ) ) )
+		{
+			// The middle square of what was rendered: the scope region, or the
+			// whole frame when the rect could not be shrunk.
+			const UINT rw = shrink ? regionW : d.Width;
+			const UINT rh = shrink ? regionH : d.Height;
+			const UINT side = rw < rh ? rw : rh;
+			RECT src = { (LONG)( ( rw - side ) / 2 ), (LONG)( ( rh - side ) / 2 ),
+						 (LONG)( ( rw + side ) / 2 ), (LONG)( ( rh + side ) / 2 ) };
+			ok = SUCCEEDED( device->StretchRect( bb, nullptr, g_scopeResolve, nullptr, D3DTEXF_NONE ) ) &&
+				 SUCCEEDED( device->StretchRect( g_scopeResolve, &src, ts, nullptr, D3DTEXF_LINEAR ) );
+			ts->Release();
+		}
+		bb->Release();
+	}
+	if ( ok )
+	{
+		++m_scopeRenders;
+		m_scopeMsTotal += ScopeNowMs() - t0;
+	}
+	else if ( m_scopeFails++ == 0 )
+		LogWarn( "scope: could not copy the scope view into its texture -- the scope stays dark" );
+	return ok;
+}
+
 void StereoRenderer::ReleaseEyeSurfaces()
 {
+	// Source resets the device on level load, which is when it frees materials:
+	// cached names keyed by their addresses go with them.
+	ClearMaterialNameCache();
+	ReleaseScope();
 	for ( int b = 0; b < kBufferCount; ++b )
 	{
 		for ( int i = 0; i < kEyeCount; ++i )
@@ -1737,6 +2844,8 @@ IDirect3DSurface9* StereoRenderer::EyeSurface( int eye ) const
 const EyeParams& StereoRenderer::CurrentEyeParams() const
 {
 	static EyeParams invalid;
+	if ( m_scopePass )
+		return m_scopeParams;
 	if ( !m_vr )
 		return invalid;
 	return m_vr->GetEyeParams( m_currentEye );
@@ -2018,6 +3127,7 @@ void StereoRenderer::LogMatrixPathStats() const
 
 	LogFrustumCoverage();
 	LogFrameTiming();
+	LogSinglePass();
 
 	if ( g_countOrtho > 0 && g_countOrthoShifted == 0 && m_settings.hudConvergence != 0.0f )
 		LogWarn( "stereo: Ortho is called but never during an eye pass -- the HUD is "
@@ -2253,6 +3363,12 @@ bool StereoRenderer::ProjectWorldToBackbuffer( const Vector& world, int eye,
 	outX = ( ndcX * 0.5f + 0.5f ) * (float)g_eyeWidth;
 	outY = ( 0.5f - ndcY * 0.5f ) * (float)g_eyeHeight;
 	return true;
+}
+
+bool StereoRenderer::LastViewCamera( Vector& out ) const
+{
+	out = g_lastViewCamera;
+	return g_haveLastViewCamera;
 }
 
 bool StereoRenderer::ProjectTangentToBackbuffer( float tanX, float tanY, int eye,
@@ -2507,7 +3623,13 @@ bool StereoRenderer::BindViewSetup( void* viewRenderFn )
 	void* viewRender = *viewGlobal;
 	if ( !viewRender )
 	{
-		LogWarn( "view: `view` global at %p is null", (void*)viewGlobal );
+		// Too early, not wrong: the client has not created its view yet. This
+		// used to be a permanent refusal, and OpenXR's slower start-up hit it --
+		// no head tracking, no gun and no menu panel for the whole session.
+		if ( !m_pendingViewRender )
+			Log( "view: `view` global at %p is still null -- the client is not "
+				 "initialised yet; retrying every frame", (void*)viewGlobal );
+		m_pendingViewRender = viewRenderFn;
 		return false;
 	}
 
@@ -2878,6 +4000,36 @@ void StereoRenderer::RenderBothEyes( void ( *renderOnce )( void* ctx ), void* ct
 
 	const double framePassStartMs = NowMs();
 
+	// The scope's view first, so both eyes can draw it on the lens.
+	// scope_rate 2: a new scope picture every other frame; the lens keeps
+	// showing the last one in between.
+	if ( m_scopeWant && ownView && ( m_scopeFrame++ % (unsigned int)m_scopeRate ) == 0 )
+	{
+		g_perfPhase = kPerfScope;
+		RenderScopePass( renderOnce, ctx, baseView );
+		g_perfPhase = kPerfOther;
+	}
+	if ( !m_scopeWant )
+		m_scopeFrame = 0;
+	m_scopeWant = false;
+
+	// ---- SINGLE-PASS STEREO ---------------------------------------------
+	//
+	// Eye 0 is rendered by the engine while our d3d9.dll records it; eye 1 is
+	// that recording replayed with every vertex corrected for the other eye.
+	// Never in a menu (the menu quad and cursor are built per eye pass), and
+	// only with our own per-eye projection, which the correction assumes.
+	CheckSinglePassHealth();
+	const bool spWanted = m_spWanted && !m_spBroken && ownView && !g_cursorVisible &&
+						  m_settings.perEyeProjection && m_vr && D3D9StereoAvailable();
+	bool spThisFrame = false;
+	if ( m_spWanted && !spWanted )
+		++m_spFallbacks;
+
+	// Material names are cached by pointer; see CachedMaterialName.
+	if ( ( m_eyeFrames % 4000 ) == 0 )
+		ClearMaterialNameCache();
+
 	for ( int eye = 0; eye < kEyeCount; ++eye )
 	{
 		m_currentEye = eye;
@@ -2892,6 +4044,9 @@ void StereoRenderer::RenderBothEyes( void ( *renderOnce )( void* ctx ), void* ct
 		Probe().NoteEyePass();
 
 		// ---- FADE DETECTION, BY CALL COUNT --------------------------------
+		//
+		// (Single-pass: eye 1's iteration reads eye 0's count, so the next
+		// frame's eye 0 would only ever read zero -- skipped below.)
 		//
 		// The fade cannot be identified from Detour_Ortho's ARGUMENTS. Measured
 		// on hardware: it draws through l=0 t=0 r=2206 b=2160 zn=-99999
@@ -2918,6 +4073,7 @@ void StereoRenderer::RenderBothEyes( void ( *renderOnce )( void* ctx ), void* ct
 		// No feedback loop -- suspending the HUD anchor does not change how
 		// many times the engine calls Ortho, so the detector cannot re-arm
 		// itself. That is the test the divergence latch failed.
+		if ( !( m_spLastFrame && eye == 0 ) )
 		{
 			const long n = InterlockedExchange( &g_orthoCallsThisPass, 0 );
 			if ( n >= 0 && n < kOrthoHistogramBuckets )
@@ -2938,7 +4094,31 @@ void StereoRenderer::RenderBothEyes( void ( *renderOnce )( void* ctx ), void* ct
 				g_fadeActive = false;
 			}
 		}
+		// ---- SINGLE-PASS: EYE 1 IS A REPLAY -------------------------------
+		if ( eye == 1 && spThisFrame )
+		{
+			g_perfPhase = kPerfEye1;
+			D3D9StereoFrameDesc desc;
+			const bool replayed = BuildStereoFrame( baseView, desc ) && D3D9StereoReplay( desc );
+			if ( replayed )
+			{
+				g_perfPhase = kPerfOverlay;
+				// The overlays below read the eye camera from the view setup.
+				if ( ownView )
+					ApplyEyeToViewSetup( *m_viewSetup, baseView, eye );
+				if ( m_postEyePass )
+					m_postEyePass( eye );
+				CaptureEye( eye );
+				++m_spFrames;
+				continue;
+			}
+			// Refused: this frame's eye 1 is rendered the ordinary way below.
+			++m_spReplayErrors;
+			spThisFrame = false;
+		}
+
 		m_inEyePass = true;
+		g_hudOrtho.valid = false;
 
 		if ( ownView )
 			ApplyEyeToViewSetup( *m_viewSetup, baseView, eye );
@@ -2948,12 +4128,34 @@ void StereoRenderer::RenderBothEyes( void ( *renderOnce )( void* ctx ), void* ct
 		ClearOffsetHistory();
 		InterlockedExchange( &g_perspectiveThisPass, 0 );
 
+		// Recording starts BEFORE the pre-pass, so its black clear (see
+		// ClearEyeImage) is replayed for eye 1 too.
+		if ( eye == 0 && spWanted )
+		{
+			m_spOrigin0 = m_viewSetup->origin;
+			g_spHaveView0 = false;
+			g_spOverrideCount = 0;
+			spThisFrame = D3D9StereoBeginRecord();
+			m_spRecording = spThisFrame;
+		}
+
 		// Anything that must exist in BOTH eyes gets re-submitted here rather
 		// than once per frame. See SetPreEyePass.
 		if ( m_preEyePass )
 			m_preEyePass( eye );
 
+		g_perfPhase = eye == 0 ? kPerfEye0 : kPerfEye1;
+		g_spsTrace.BeginEyePass( eye, D3D9Device() );
 		renderOnce( ctx );
+		g_spsTrace.EndEyePass( eye );
+		g_perfPhase = kPerfOverlay;
+
+		if ( m_spRecording )
+		{
+			m_spRecording = false;
+			if ( !D3D9StereoEndRecord() )
+				spThisFrame = false;
+		}
 
 		m_inEyePass = false;
 
@@ -2972,6 +4174,9 @@ void StereoRenderer::RenderBothEyes( void ( *renderOnce )( void* ctx ), void* ct
 		// Snapshot the backbuffer before the next pass overwrites it.
 		CaptureEye( eye );
 	}
+
+	g_perfPhase = kPerfOther;
+	m_spLastFrame = spThisFrame;
 
 	if ( ownView )
 		*m_viewSetup = baseView;

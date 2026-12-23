@@ -806,7 +806,14 @@ public:
 		// button hold plus a tail that covers the engine's resolution. The gun
 		// keeps pointing where the hand does; only what the ENGINE is told to
 		// swing along changes.
-		if ( m_aimSource == kAimController && !m_forceHeadAim )
+		// A thrown grenade (input/grenade_belt.h): the game throws along the aim,
+		// so for a moment after the release the aim is the throw's direction.
+		if ( m_throwAim )
+		{
+			out.x = Clamp( m_throwAngles.x, -m_pitchLimit, m_pitchLimit );
+			out.y = NormalizeAngle( m_bodyYaw + m_throwAngles.y + m_yawOffset );
+		}
+		else if ( m_aimSource == kAimController && !m_forceHeadAim )
 		{
 			const ControllerPose& weapon = vr.WeaponHand();
 			if ( weapon.valid )
@@ -1349,6 +1356,7 @@ public:
 	bool PositionalTracking() const { return m_positionalTracking; }
 
 	void SetPositionalScale( float s ) { m_positionalScale = s; }
+	float PositionalScale() const { return m_positionalScale; }
 
 	// Hard ceiling on how far the view may be displaced. A tracking glitch that
 	// reports the headset on the far side of the room would otherwise put the
@@ -1537,6 +1545,12 @@ public:
 	}
 
 	void SetForceHeadAim( bool on ) { m_forceHeadAim = on; }
+	// Room-space angles for a grenade throw, or off.
+	void SetThrowAim( bool on, const QAngle& roomAngles )
+	{
+		m_throwAim = on;
+		m_throwAngles = roomAngles;
+	}
 	bool ForceHeadAim() const { return m_forceHeadAim; }
 
 	// Controller-to-weapon transform, shared with the viewmodel. Pushed in each
@@ -1971,6 +1985,8 @@ private:
 	bool m_engineDriving = false;
 	bool m_cutsceneFollow = false;
 	bool m_forceHeadAim = false;
+	bool m_throwAim = false;
+	QAngle m_throwAngles = { 0.0f, 0.0f, 0.0f };
 	bool m_playerFrozen = false;
 	bool m_wasFrozen = false;
 	bool m_frozenLatch = true;

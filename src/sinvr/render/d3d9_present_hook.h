@@ -69,4 +69,19 @@ void CaptureEye( int eye );
 // the render thread, inside a pass, which is exactly where that one caller is.
 IDirect3DDevice9* D3D9Device();
 
+// Called just before the device is Reset, on the render thread: anything held
+// in D3DPOOL_DEFAULT has to be released by then (the VR settings menu's panel).
+void SetBeforeDeviceReset( void ( *fn )() );
+
+// Single-pass stereo, through our d3d9.dll (see d3d9_vr_iface.h). Available
+// only when that DLL exports SinVRStereoVersion: the methods sit past the end
+// of older builds' vtable, and calling one there would jump into garbage.
+struct D3D9StereoFrameDesc;
+struct D3D9StereoStats;
+bool D3D9StereoAvailable();
+bool D3D9StereoBeginRecord();   // into the current backbuffer
+bool D3D9StereoEndRecord();
+bool D3D9StereoReplay( const D3D9StereoFrameDesc& desc );
+bool D3D9StereoGetStats( D3D9StereoStats& out );
+
 } // namespace sinvr

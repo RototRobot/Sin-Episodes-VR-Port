@@ -1,6 +1,14 @@
 {
    "default_bindings": [
       {
+         "controller_type": "oculus_touch",
+         "binding_url": "bindings_oculus_touch.json"
+      },
+      {
+         "controller_type": "hpmotioncontroller",
+         "binding_url": "bindings_hpmotioncontroller.json"
+      },
+      {
          "controller_type": "vive_cosmos_controller",
          "binding_url": "bindings_vive_cosmos_controller.json"
       },
@@ -9,74 +17,48 @@
          "binding_url": "bindings_knuckles.json"
       },
       {
-         "controller_type": "oculus_touch",
-         "binding_url": "bindings_oculus_touch.json"
-      },
-      {
          "controller_type": "vive_controller",
          "binding_url": "bindings_vive_controller.json"
       }
    ],
    "actions": [
       {
-         "name": "/actions/sinvr/in/Move",
+         "name": "/actions/sinvr/in/Stick",
          "type": "vector2"
       },
       {
-         "name": "/actions/sinvr/in/Turn",
-         "type": "vector2"
-      },
-      {
-         "name": "/actions/sinvr/in/Attack",
+         "name": "/actions/sinvr/in/StickClick",
          "type": "boolean"
       },
       {
-         "name": "/actions/sinvr/in/Attack2",
+         "name": "/actions/sinvr/in/Trigger",
          "type": "boolean"
       },
       {
-         "name": "/actions/sinvr/in/Jump",
+         "name": "/actions/sinvr/in/Grip",
          "type": "boolean"
       },
       {
-         "name": "/actions/sinvr/in/Use",
+         "name": "/actions/sinvr/in/ButtonA",
          "type": "boolean"
       },
       {
-         "name": "/actions/sinvr/in/Reload",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/Crouch",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/NextWeapon",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/PrevWeapon",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/Flashlight",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/Grenade",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/Menu",
-         "type": "boolean"
-      },
-      {
-         "name": "/actions/sinvr/in/Recenter",
+         "name": "/actions/sinvr/in/ButtonB",
          "type": "boolean"
       },
       {
          "name": "/actions/sinvr/out/Haptic",
          "type": "vibration"
+      },
+      {
+         "name": "/actions/sinvr/in/HandSkeletonLeft",
+         "type": "skeleton",
+         "skeleton": "/skeleton/hand/left"
+      },
+      {
+         "name": "/actions/sinvr/in/HandSkeletonRight",
+         "type": "skeleton",
+         "skeleton": "/skeleton/hand/right"
       }
    ],
    "action_sets": [
@@ -89,21 +71,15 @@
       {
          "language_tag": "en_US",
          "/actions/sinvr": "SiN VR",
-         "/actions/sinvr/in/Move": "Move (left stick)",
-         "/actions/sinvr/in/Turn": "Turn (right stick)",
-         "/actions/sinvr/in/Attack": "Fire",
-         "/actions/sinvr/in/Attack2": "Alt fire",
-         "/actions/sinvr/in/Jump": "Jump",
-         "/actions/sinvr/in/Use": "Use",
-         "/actions/sinvr/in/Reload": "Reload",
-         "/actions/sinvr/in/Crouch": "Crouch",
-         "/actions/sinvr/in/NextWeapon": "Next weapon",
-         "/actions/sinvr/in/PrevWeapon": "Previous weapon",
-         "/actions/sinvr/in/Flashlight": "Flashlight",
-         "/actions/sinvr/in/Menu": "Menu / Escape",
-         "/actions/sinvr/in/Recenter": "Recentre view",
-         "/actions/sinvr/in/Grenade": "Throw grenade",
-         "/actions/sinvr/out/Haptic": "Vibration (both hands)"
+         "/actions/sinvr/in/Stick": "Thumbstick (move on one hand, turn / crouch / zoom on the other)",
+         "/actions/sinvr/in/StickClick": "Stick click (recentre, flashlight; double: VR menu, pause)",
+         "/actions/sinvr/in/Trigger": "Trigger (fire; with grip held: alt fire)",
+         "/actions/sinvr/in/Grip": "Grip (gun hand: holster / grenade; off hand: magazine, foregrip, use)",
+         "/actions/sinvr/in/ButtonA": "Lower face button (jump)",
+         "/actions/sinvr/in/ButtonB": "Upper face button (gun hand: reload; off hand: weapon menu)",
+         "/actions/sinvr/out/Haptic": "Vibration (both hands)",
+         "/actions/sinvr/in/HandSkeletonLeft": "Hand skeleton (left)",
+         "/actions/sinvr/in/HandSkeletonRight": "Hand skeleton (right)"
       }
    ]
 }

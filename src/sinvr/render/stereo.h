@@ -7,6 +7,7 @@
 
 struct IDirect3DDevice9;
 struct IDirect3DSurface9;
+struct IDirect3DTexture9;
 
 namespace sinvr {
 
@@ -234,6 +235,11 @@ struct StereoSettings
 	bool freezeTime = false;
 
 	float zNear = 3.0f;    // Source units
+	// vr_near_clip: the nearest the eye projection draws, in Source units. The
+	// game asks for 7 (about 13 cm at room scale), which cut through the
+	// chest when looking down and the gun brought close to the face. Only
+	// ever lowers the game's own value; 0 keeps the game's.
+	float nearClip = 2.0f;
 	float zFar = 28800.0f;
 };
 
@@ -388,6 +394,70 @@ public:
 		m_haveHudAnchor = true;
 	}
 	void ClearHudAnchor() { m_haveHudAnchor = false; }
+
+	// ---- PER-ELEMENT ROUTING OF THE GAME'S 2D HUD ---------------------------
+	//
+	// The vanilla HUD is one 2D layer; moving it (the anchor) moved everything
+	// in it. Each element is now routed as the game paints it (vgui
+	// PaintTraverse, slot-proved in InstallPanelRouting): the damage and zoom
+	// overlays and the 1x1 screen-effects window draw across the whole view,
+	// the captions get a placement of their own low in the middle of the view,
+	// and in the VR HUD styles the vanilla health / ammo / timers / pickup
+	// notices are not painted at all.
+	void SetHeadBasis( const Vector& f, const Vector& r, const Vector& u )
+	{
+		m_headF = f;
+		m_headR = r;
+		m_headU = u;
+		m_haveHeadBasis = true;
+	}
+	bool HeadBasis( Vector& f, Vector& r, Vector& u ) const
+	{
+		f = m_headF;
+		r = m_headR;
+		u = m_headU;
+		return m_haveHeadBasis;
+	}
+	// hud_caption_down (degrees below the eye line), hud_caption_size (1 = the
+	// game's own size across the whole view), hud_caption_distance (units).
+	void SetCaptionPlacement( float downDeg, float size, float distance, float width,
+							  float hintAbove )
+	{
+		m_captionDown = downDeg;
+		m_captionSize = size;
+		m_captionDistance = distance;
+		m_captionWidth = width;
+		m_hintAbove = hintAbove;
+	}
+	// hud_caption_width: the caption box's width as a share of the view -- the
+	// game's box is narrowed to it so the text can be scaled up and still fit.
+	float CaptionWidth() const { return m_captionWidth; }
+	// hud_hint_above: the hint box sits this many degrees above the captions.
+	float HintAbove() const { return m_hintAbove; }
+	float CaptionDown() const { return m_captionDown; }
+	float CaptionSize() const { return m_captionSize; }
+	float CaptionDistance() const { return m_captionDistance; }
+	// hud_panel_routing; and whether the vanilla HUD's own health / ammo /
+	// timers / pickups are to be skipped (the VR HUD styles).
+	void SetPanelRouting( bool on ) { m_panelRouting = on; }
+	bool PanelRoutingWanted() const { return m_panelRouting; }
+	void SetHideVanillaStatus( bool on ) { m_hideVanillaStatus = on; }
+	bool HideVanillaStatus() const { return m_hideVanillaStatus; }
+	// Hardcore: the arrows that say where a hit came from.
+	void SetHideHitDirection( bool on ) { m_hideHitDirection = on; }
+	bool HideHitDirection() const { return m_hideHitDirection; }
+	// Proved and hooked: the routes above are live.
+	bool PanelRoutingActive() const;
+	// Once a frame until it succeeds; cheap when done.
+	bool InstallPanelRouting();
+	// vgui2's panel interface, once its slots are proved; null before.
+	void* VguiPanel() const;
+	// Asked before each panel paints; true leaves it out. render/menu_scene.h.
+	typedef bool ( *PanelFilterFn )( unsigned int vpanel );
+	void SetPanelFilter( PanelFilterFn fn );
+	// This eye's own projection, at any near and far.
+	bool EyeProjection( int eye, float zNear, float zFar, float ( &out )[4][4] ) const;
+	void LogPanelRouting() const;
 	bool HudAnchor( Vector& headToAnchor, Vector& f, Vector& r, Vector& u ) const
 	{
 		headToAnchor = m_hudAnchor;
@@ -442,9 +512,30 @@ public:
 	unsigned int HudAnchorSuspendUntil() const { return m_hudAnchorSuspendUntilMs; }
 
 	bool HudAnchored() const { return m_hudAnchored; }
+	Vector m_headF = { 1, 0, 0 }, m_headR = { 0, -1, 0 }, m_headU = { 0, 0, 1 };
+	bool m_haveHeadBasis = false;
+	float m_captionDown = 20.0f, m_captionSize = 2.6f, m_captionDistance = 50.0f;
+	float m_captionWidth = 0.5f, m_hintAbove = 14.0f;
+	bool m_panelRouting = true;
+	bool m_hideVanillaStatus = false;
+	bool m_hideHitDirection = false;
 	// Below 1 shrinks the HUD on screen: the ortho window is widened, so what
 	// is drawn inside it covers less of the view.
 	void SetHudScale( float s ) { m_hudScale = s; }
+	// hud_anchor_depth: the distance (units) the anchored HUD is shown at, for
+	// stereo only -- its place in view is unchanged. The anchor itself sits
+	// ~75 units out, behind the gun when you look down, so the panel drawn over
+	// the gun read as two images. 0 = the anchor's own distance.
+	void SetHudDepth( float d ) { m_hudDepth = d; }
+	float HudDepth() const { return m_hudDepth; }
+	// hud_hint_size: the hint box's text scale (the captions have their own).
+	float m_hintSize = 1.3f;
+	// hud_radio_*: the radio caller's portrait (the game's HudPoliceRadio, a
+	// 32 px face in the screen's top-left corner, far outside a headset's
+	// view). Held up and to the left of where you look, at the captions'
+	// distance: size like hud_caption_size, angles in degrees.
+	float m_radioSize = 1.6f, m_radioLeft = 24.0f, m_radioUp = 16.0f;
+	float m_hudDepth = 28.0f;
 	float HudScale() const { return m_hudScale; }
 	void SetHudClamp( bool on ) { m_hudClamp = on; }
 	bool HudClamp() const { return m_hudClamp; }
@@ -530,6 +621,8 @@ public:
 	{
 		if ( zNear > 0.0f && zFar > zNear )
 		{
+			if ( m_settings.nearClip > 0.05f && m_settings.nearClip < zNear )
+				zNear = m_settings.nearClip;
 			m_settings.zNear = zNear;
 			m_settings.zFar = zFar;
 		}
@@ -590,6 +683,11 @@ public:
 	// One eye's frustum as actually rendered, after the extension to the render
 	// target's aspect. False if that eye's parameters are not up yet.
 	bool EyeFrustumExtents( int eye, float& l, float& r, float& t, float& b ) const;
+
+	// World position of the camera of the most recent view matrix the engine
+	// loaded. Compared with the eye's own origin it says whether the engine is
+	// drawing the main scene right now, or the 3D skybox or a reflection.
+	bool LastViewCamera( Vector& out ) const;
 
 	// Backbuffer size in pixels, as measured from the real surface at eye-surface
 	// creation. 0 until then. NOT the window client size -- those differ here
@@ -652,6 +750,61 @@ public:
 	// engine's draw order entirely rather than fighting it.
 	typedef void ( *PostEyePassFn )( int eye );
 	void SetPostEyePass( PostEyePassFn fn ) { m_postEyePass = fn; }
+
+	// ---- THE SCOPE PASS -------------------------------------------------------
+	//
+	// A third, narrow view of the world, rendered before the two eyes and
+	// copied into a square texture the scope sight draws on its lens
+	// (render/scope_sight.h). Requested per frame -- a request is used by the
+	// NEXT RenderBothEyes and then cleared, so the pass only runs while a scope
+	// is actually being looked through. `tanHalf` is the tangent of half the
+	// scope's field of view.
+	void RequestScope( const Vector& origin, const QAngle& angles, float tanHalf )
+	{
+		m_scopeOrigin = origin;
+		m_scopeAngles = angles;
+		m_scopeTan = tanHalf;
+		m_scopeWant = true;
+	}
+	IDirect3DTexture9* ScopeTexture() const;
+	// scope_resolution: the scope picture's size in pixels. The pass renders
+	// only a region that size (plus the backbuffer's aspect), not the whole
+	// eye-sized frame it used to crop from. scope_rate: 1 = a new picture every
+	// frame, 2 = every other frame.
+	void SetScopeQuality( int resolution, int rate )
+	{
+		m_scopeRes = resolution < 128 ? 128 : ( resolution > 2048 ? 2048 : resolution );
+		m_scopeRate = rate < 1 ? 1 : ( rate > 4 ? 4 : rate );
+	}
+	// The View_Render rect of this frame, for a scope pass that renders only a
+	// scope-sized region. NOT SET (2026-12-22): tested, the scope then showed
+	// the wrong part of the world, and the pass is CPU-bound anyway (6.2 ->
+	// 5.4 ms) -- scope_rate is the saving that counts. Left for a later look.
+	void SetPassRect( vrect_t* rect ) { m_passRect = rect; }
+	// Bumped each time the texture is refreshed.
+	unsigned int ScopeRenders() const { return m_scopeRenders; }
+	bool InScopePass() const { return m_scopePass; }
+	void LogScope() const;
+
+	// ---- SINGLE-PASS STEREO ---------------------------------------------------
+	//
+	// The engine renders eye 0 only; our d3d9.dll records that pass and replays
+	// it for eye 1 with every vertex corrected for the other eye (see
+	// dxvk-sinvr/src/d3d9/d3d9_stereo.h). Roughly halves the CPU cost of the
+	// eye passes. Off in menus, and whenever the d3d9.dll cannot do it.
+	// sky_scale: the 3D skybox's scale (sky_camera's, 16 in almost every map).
+	void SetSinglePass( bool on, float skyScale )
+	{
+		m_spWanted = on;
+		m_spSkyScale = ( skyScale > 0.5f ) ? skyScale : 16.0f;
+	}
+	// True from the start of eye 0's recorded pass to its end.
+	bool SinglePassRecording() const { return m_spRecording; }
+	// Eye 0's camera position this frame, for telling the main view apart.
+	const Vector& SinglePassOrigin0() const { return m_spOrigin0; }
+	// For the HUD dry run in Detour_Ortho: what eye 1 WOULD get.
+	void SetCurrentEyeForDryRun( int eye ) { m_currentEye = eye; }
+	void LogSinglePass() const;
 
 	// Pretend the view is not ready for the first N bind attempts.
 	//
@@ -807,6 +960,37 @@ private:
 	unsigned int m_menuPanelDraws = 0;
 	int m_currentEye = 0;
 	unsigned long long m_eyeFrames = 0;
+
+	bool RenderScopePass( void ( *renderOnce )( void* ctx ), void* ctx, const CViewSetup& base );
+	bool m_scopeWant = false;
+	bool m_scopePass = false;
+	Vector m_scopeOrigin = { 0.0f, 0.0f, 0.0f };
+	QAngle m_scopeAngles = { 0.0f, 0.0f, 0.0f };
+	float m_scopeTan = 0.05f;
+	EyeParams m_scopeParams;
+	unsigned int m_scopeRenders = 0;
+	int m_scopeRes = 768;
+	int m_scopeRate = 2;
+	unsigned int m_scopeFrame = 0;
+	vrect_t* m_passRect = nullptr;
+	unsigned int m_scopeFails = 0;
+	double m_scopeMsTotal = 0.0;
+
+	bool BuildStereoFrame( const CViewSetup& base, struct D3D9StereoFrameDesc& desc );
+	void CheckSinglePassHealth();
+	bool m_spWanted = false;
+	float m_spSkyScale = 16.0f;
+	bool m_spRecording = false;
+	bool m_spLastFrame = false;      // last frame was single-pass
+	bool m_spBroken = false;         // turned off for the rest of the run
+	Vector m_spOrigin0 = { 0.0f, 0.0f, 0.0f };
+	unsigned int m_spFrames = 0;     // frames rendered single-pass
+	unsigned int m_spFallbacks = 0;  // frames it was wanted but not used
+	unsigned int m_spReplayErrors = 0;
+	unsigned int m_spLastFailed = 0;
+	unsigned int m_spLastReplayed = 0;
+	unsigned int m_spViewChecked = 0;
+	double m_spViewCheckErr = 0.0;
 };
 
 StereoRenderer& Stereo();

@@ -104,6 +104,32 @@ public:
 
 	bool Valid() const { return m_head != nullptr; }
 
+	// An entity's network class name ("CWeaponMagnum"), or null. Through its
+	// IClientNetworkable (C_BaseEntity + 8, GetClientClass is slot 2), and
+	// trusted only if the answer is one of the registered classes.
+	const char* ClassNameOf( void* entity ) const
+	{
+		if ( !m_head || !entity )
+			return nullptr;
+		ClientClassRaw* cc = nullptr;
+		__try
+		{
+			void* net = reinterpret_cast<unsigned char*>( entity ) + 8;
+			void** vt = *reinterpret_cast<void***>( net );
+			typedef ClientClassRaw*( __thiscall * Fn )( void* );
+			cc = reinterpret_cast<Fn>( vt[2] )( net );
+		}
+		__except ( EXCEPTION_EXECUTE_HANDLER )
+		{
+			return nullptr;
+		}
+		int guard = 0;
+		for ( ClientClassRaw* c = m_head; c && guard < 4096; c = c->m_pNext, ++guard )
+			if ( c == cc )
+				return c->m_pNetworkName;
+		return nullptr;
+	}
+
 	// Offset of `propName` from the start of an entity of network class
 	// `className`, or -1. Recurses nested tables and accumulates their offsets,
 	// so "m_vecPunchAngle" resolves even though it lives in DT_Local.
@@ -136,10 +162,13 @@ public:
 	// so first-match-anywhere could return a real offset into the wrong
 	// class -- which is worse than finding nothing, because it reads as
 	// success.
-	int FindAnywhere( const char* propName, const char** outClass ) const
+	// `outType`: the prop's send type -- 0 int, 1 float, 2 vector, 3 string.
+	int FindAnywhere( const char* propName, const char** outClass, int* outType = nullptr ) const
 	{
 		if ( outClass )
 			*outClass = nullptr;
+		if ( outType )
+			*outType = -1;
 		if ( !m_head || !propName )
 			return -1;
 
@@ -155,7 +184,7 @@ public:
 					continue;
 
 				const int off = FindInTable(
-					reinterpret_cast<RecvTableRaw*>( c->m_pRecvTable ), propName, 0 );
+					reinterpret_cast<RecvTableRaw*>( c->m_pRecvTable ), propName, 0, outType );
 				if ( off >= 0 )
 				{
 					if ( outClass )
@@ -187,7 +216,8 @@ private:
 		return false;
 	}
 
-	static int FindInTable( RecvTableRaw* table, const char* propName, int depth )
+	static int FindInTable( RecvTableRaw* table, const char* propName, int depth,
+							int* outType = nullptr )
 	{
 		// Depth cap rather than trust: a malformed pointer chain would otherwise
 		// recurse until the stack gives out.
@@ -216,13 +246,14 @@ private:
 					reinterpret_cast<const unsigned char*>( props ) + i * sizeof( RecvPropRaw ) );
 
 			const char* name = nullptr;
-			int offset = 0;
+			int offset = 0, type = -1;
 			void* child = nullptr;
 			__try
 			{
 				name = p->m_pVarName;
 				offset = p->m_Offset;
 				child = p->m_pDataTable;
+				type = p->m_RecvType;
 			}
 			__except ( EXCEPTION_EXECUTE_HANDLER )
 			{
@@ -233,13 +264,17 @@ private:
 				continue;
 
 			if ( _stricmp( name, propName ) == 0 )
+			{
+				if ( outType )
+					*outType = type;
 				return offset;
+			}
 
 			// Nested table: its props are relative to it, so carry the offset.
 			if ( child )
 			{
 				const int inner = FindInTable( reinterpret_cast<RecvTableRaw*>( child ),
-											   propName, depth + 1 );
+											   propName, depth + 1, outType );
 				if ( inner >= 0 )
 					return offset + inner;
 			}

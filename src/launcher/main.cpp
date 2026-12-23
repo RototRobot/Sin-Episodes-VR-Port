@@ -71,6 +71,11 @@
 // load-time dependency would stop it starting at all.
 #include <openvr.h>
 
+// The OpenXR half: loading and runtime choice shared with the mod, so the two
+// cannot disagree. Delay-loaded, for the same reason.
+#include "../common/openxr_boot.h"
+#include "blade_vr.h"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -648,7 +653,7 @@ void AppendEnvVar( std::wstring& block, const std::wstring& entry )
 // The mod OWNS that file -- it regenerates it when keys are missing -- so the
 // launcher only ever reads. A `key = value` line, '#' comments, whitespace
 // anywhere.
-bool ReadCfgFloat( const fs::path& cfg, const char* key, float& out )
+bool ReadCfgString( const fs::path& cfg, const char* key, std::string& out )
 {
 	std::ifstream f( cfg );
 	if ( !f )
@@ -677,10 +682,50 @@ bool ReadCfgFloat( const fs::path& cfg, const char* key, float& out )
 		if ( k != want || v.empty() )
 			continue;
 
-		out = (float)atof( v.c_str() );
+		out = v;
 		return true;
 	}
 	return false;
+}
+
+bool ReadCfgFloat( const fs::path& cfg, const char* key, float& out )
+{
+	std::string v;
+	if ( !ReadCfgString( cfg, key, v ) )
+		return false;
+	out = (float)atof( v.c_str() );
+	return true;
+}
+
+// The same question through OpenXR, when that is what the mod will use. The
+// instance is destroyed again before the game starts.
+HeadsetRes QueryHeadsetResolutionXR( const fs::path& gameDir, const fs::path& cfg )
+{
+	HeadsetRes out;
+	std::string runtime = "openvr", json = "auto";
+	ReadCfgString( cfg, "vr_runtime", runtime );
+	ReadCfgString( cfg, "xr_runtime_json", json );
+	if ( _stricmp( runtime.c_str(), "openvr" ) == 0 )
+		return out;
+
+	wchar_t wide[MAX_PATH] = {};
+	if ( _stricmp( json.c_str(), "auto" ) != 0 )
+		MultiByteToWideChar( CP_ACP, 0, json.c_str(), -1, wide, MAX_PATH - 1 );
+	if ( !sinvr::xrboot::WantOpenXR( runtime.c_str(), wide, &Say ) ||
+		 !sinvr::xrboot::LoadLoader( gameDir.c_str(), &Say ) )
+		return out;
+
+	sinvr::xrboot::Instance xr;
+	if ( !sinvr::xrboot::Create( xr, wide, &Say ) )
+	{
+		Say( "openxr: %s -- asking OpenVR instead", xr.error );
+		return out;
+	}
+	out.width = xr.width;
+	out.height = xr.height;
+	out.ok = xr.width > 0 && xr.height > 0;
+	sinvr::xrboot::Destroy( xr );
+	return out;
 }
 
 // The desktop the game's window has to fit inside, in PHYSICAL pixels.
@@ -805,6 +850,7 @@ int wmain( int argc, wchar_t** argv )
 	}
 
 	int rc = 0;
+	bool launchedOk = false;
 	do
 	{
 		if ( exe.empty() )
@@ -844,6 +890,15 @@ int wmain( int argc, wchar_t** argv )
 			if ( !Exists( gameDir / L"actions" / L"sinvr_actions.json" ) )
 				Say( "note: no actions\\sinvr_actions.json -- controller input "
 					 "will be off. Copy the mod's actions\\ folder here to enable it." );
+			// Also survivable: each costs one feature.
+			if ( !Exists( gameDir / L"sinvr_grips.ini" ) )
+				Say( "note: no sinvr_grips.ini -- the hand poses on the guns will be off" );
+			if ( !Exists( gameDir / L"sinvr_hud" ) )
+				Say( "note: no sinvr_hud\\ folder -- the wrist displays will be plain boxes" );
+			if ( !Exists( gameDir / L"sinvr_menu" ) )
+				Say( "note: no sinvr_menu\\ folder -- the main menu's platform will be missing" );
+			if ( !Exists( gameDir / L"openxr_loader.dll" ) )
+				Say( "note: no openxr_loader.dll -- vr_runtime = openxr will not work" );
 			if ( missing > 0 )
 			{
 				Say( "%d of %zu mod files are not in the game folder.", missing, total );
@@ -895,6 +950,30 @@ int wmain( int argc, wchar_t** argv )
 			else
 			{
 				Say( "game branch: loose content (no vpks\\ archives) -- the mod's content files apply" );
+			}
+		}
+
+		// ---- Blade's hands ---------------------------------------------------
+		{
+			int changed = 0;
+			std::string why;
+			switch ( bladevr::Make( gameDir, changed, why ) )
+			{
+			case bladevr::Result::Made:
+				Say( "Blade's hands: made SE1\\models\\sinvr\\blade_vr from your game files "
+					 "(%d finger vertices)", changed );
+				break;
+			case bladevr::Result::UpToDate:
+				Say( "Blade's hands: ready" );
+				break;
+			case bladevr::Result::NoSource:
+				Say( "Blade's hands: SE1\\models\\characters\\Blade not found -- the VR hands "
+					 "need the \"loose\" branch" );
+				break;
+			case bladevr::Result::Failed:
+				Say( "Blade's hands: %s -- using the game's own model, whose fingers "
+					 "stretch when bent", why.c_str() );
+				break;
 			}
 		}
 
@@ -1008,6 +1087,13 @@ int wmain( int argc, wchar_t** argv )
 				if ( ReadCfgFloat( scfg, "dxvk_sample_rate_shading", srs ) && srs > 0.5f )
 					cfg += L";d3d9.forceSampleRateShading = True";
 
+				// Alpha-to-coverage on every opaque alpha-tested draw: the
+				// cheap fix for the same grate / fence shimmer, at normal
+				// shading cost (our DXVK fork's d3d9.forceAlphaToCoverage).
+				float atoc = 0.0f;
+				if ( ReadCfgFloat( scfg, "dxvk_alpha_to_coverage", atoc ) && atoc > 0.5f )
+					cfg += L";d3d9.forceAlphaToCoverage = True";
+
 				// Forced anisotropy. A different axis of the same complaint:
 				// texture shimmer at grazing angles, which no amount of MSAA
 				// or sample-rate shading addresses. Cheap, unlike the above.
@@ -1117,7 +1203,9 @@ int wmain( int argc, wchar_t** argv )
 			}
 			else
 			{
-				const HeadsetRes hr = QueryHeadsetResolution( gameDir );
+				HeadsetRes hr = QueryHeadsetResolutionXR( gameDir, cfg );
+				if ( !hr.ok )
+					hr = QueryHeadsetResolution( gameDir );
 				if ( hr.ok )
 				{
 					if ( scale <= 0.05f || scale > 4.0f )
@@ -1368,11 +1456,20 @@ int wmain( int argc, wchar_t** argv )
 		Say( "the shipped %S was never written to", kExeName );
 		Say( "log: %S\\sinvr.log", gameDir.c_str() );
 
+		// Reported 2026-12-20: quitting the game left this window open, waiting
+		// for Enter. On success it now waits for the game and closes with it;
+		// only a failure keeps the window up, so its message can be read.
 		CloseHandle( pi.hThread );
+		if ( ownConsole )
+		{
+			Say( "this window closes when the game does" );
+			WaitForSingleObject( pi.hProcess, INFINITE );
+		}
 		CloseHandle( pi.hProcess );
+		launchedOk = true;
 	} while ( false );
 
-	if ( ownConsole )
+	if ( ownConsole && !launchedOk )
 	{
 		printf( "\nPress Enter to close." );
 		fflush( stdout );
