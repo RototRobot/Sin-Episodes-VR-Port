@@ -80,6 +80,12 @@ constexpr int kMoveDataAbsOrigin = 100;
 // Source branch -- it is part of the network protocol, not a compile-time
 // detail, so this is one of the few constants here that is not a measurement.
 constexpr int kMoveDataButtons = 36;
+
+// Forward and side move, and the player's own top speed (237.5 on foot), from
+// the same probe.
+constexpr int kMoveDataForward = 44;
+constexpr int kMoveDataSide = 48;
+constexpr int kMoveDataClientMax = 60;
 constexpr int kInAttack = 1;
 
 struct SixDofSettings
@@ -174,6 +180,9 @@ public:
 	void SetEnabled( bool on ) { m_enabled = on; }
 	bool Enabled() const { return m_enabled; }
 	bool Bound() const { return m_iface != nullptr; }
+	void* Interface() const { return m_iface; }
+	// On a ladder the body stays on it, however the head leans.
+	void SetHeld( bool on ) { m_held = on; }
 
 	// ---- THE 6DoF WRITE PATH --------------------------------------------
 	void SetSixDof( const SixDofSettings& s ) { m_six = s; }
@@ -217,6 +226,44 @@ public:
 
 	// Called from the detour, around the original.
 	void PreMove( void* moveData );
+
+	// The move stick's share of full speed (GameInput::StickSpeed), each frame.
+	void SetStickSpeed( float share, bool ducked )
+	{
+		// The game takes a crouch down to a third by itself; much less than that
+		// and friction holds the player still, or the steps go silent.
+		m_stickSpeed = ducked && share < 0.8f ? 0.8f : share;
+	}
+	unsigned int WalkTicks() const { return m_walkTicks; }
+
+	// The keys ask for 400 and the game cuts that to the top speed, so the share
+	// is taken of the top speed, not of what was asked.
+	void PreSpeed( void* moveData )
+	{
+		if ( !moveData || m_stickSpeed >= 0.999f )
+			return;
+		__try
+		{
+			unsigned char* p = (unsigned char*)moveData;
+			float& fwd = *(float*)( p + kMoveDataForward );
+			float& side = *(float*)( p + kMoveDataSide );
+			const float top = *(const float*)( p + kMoveDataClientMax );
+			const float asked = sqrtf( fwd * fwd + side * side );
+			if ( !( asked > 1.0f && asked < 5000.0f && top > 1.0f && top < 2000.0f ) )
+				return;
+			const float full = asked < top ? asked : top;
+			float want = full * m_stickSpeed;
+			if ( want < 60.0f )      // friction would win
+				want = full < 60.0f ? full : 60.0f;
+			fwd *= want / asked;
+			side *= want / asked;
+			++m_walkTicks;
+		}
+		__except ( EXCEPTION_EXECUTE_HANDLER )
+		{
+			m_stickSpeed = 1.0f;
+		}
+	}
 
 	// Reads IN_ATTACK so the shot probe can bracket a single trigger pull.
 	// Guarded, because it reads a struct we do not own on a path that runs every
@@ -300,6 +347,7 @@ private:
 	void* m_traceSkip = nullptr;
 	Vector m_target = { 0.0f, 0.0f, 0.0f };
 	bool m_haveTarget = false;
+	bool m_held = false;
 	Vector m_achieved = { 0.0f, 0.0f, 0.0f };
 	bool m_moved = false;
 	unsigned int m_steps = 0;
@@ -312,6 +360,8 @@ private:
 	float m_headRoll = 0.0f;
 	// Length of the last applied step, which the ramp grows from.
 	float m_lastStep = 0.0f;
+	float m_stickSpeed = 1.0f;
+	unsigned int m_walkTicks = 0;
 	bool m_warnedNoTrace = false;
 
 	friend struct GameMovementDetour;
@@ -337,6 +387,7 @@ inline void __fastcall Detour_ProcessMovement( void* thisptr, void* edx,
 	// afterwards would put the player somewhere the engine had no chance to
 	// validate, which is the difference between a step and a teleport.
 	Movement().PreMove( moveData );
+	Movement().PreSpeed( moveData );
 
 	// Bracket the shot for the trace probe. Here rather than in PreMove because
 	// it is a different concern with a different switch, and PreMove returns
@@ -377,7 +428,7 @@ inline void GameMovementProbe::PreMove( void* moveData )
 {
 	m_moved = false;
 
-	if ( !moveData || !m_six.body || !m_haveTarget )
+	if ( !moveData || !m_six.body || !m_haveTarget || m_held )
 	{
 		// A menu, a cutscene or lost tracking ends any chase in progress, so the
 		// next one has to earn its start at the deadzone like any other.

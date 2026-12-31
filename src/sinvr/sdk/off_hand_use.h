@@ -16,6 +16,10 @@
 //   CPlayerHand::Simulate        every physics step while something is carried:
 //                                it is held at eye + direction * distance.
 //
+// With grab_in_hand (the default) hand_grab.h takes over what can be carried: it
+// decides what is picked up, and holds it in the hand. These three stay as the way
+// to everything else, and to carrying when that is off.
+//
 // Nothing else sees the change: shots, movement and the camera keep their aim.
 //
 // Read from this game's server.dll (2026-12-23). Every offset is checked against
@@ -27,6 +31,7 @@
 #include <math.h>
 #include <string.h>
 #include "source_interfaces.h"
+#include "hand_grab.h"
 #include "../hooks/vtable_hook.h"
 #include "../../common/log.h"
 
@@ -47,7 +52,21 @@ public:
 		m_handMs = GetTickCount();
 		m_haveHand = true;
 	}
-	void ClearHand() { m_haveHand = false; }
+	void ClearHand()
+	{
+		m_haveHand = false;
+		Grab().ClearHand();
+	}
+	// Each frame: where the head looks, in the world. Lent like the hand's, for
+	// what the hand does not find.
+	void SetGaze( const QAngle& gaze )
+	{
+		m_gaze = gaze;
+		m_haveGaze = true;
+	}
+	// Use needs nothing from the engine's aim, so the gun may keep it. When not
+	// (a pad, a vehicle, a refusal), use_aim_head turns the whole aim instead.
+	bool OwnsUse() const { return s_find && m_haveGaze && HandLive(); }
 
 	// From ProcessMovement, with the server's player. Cheap once installed.
 	void OnTick( void* player )
@@ -65,6 +84,7 @@ public:
 			void** hvt = *At<void**>( hand, kHandMotion );
 			if ( hvt[0] != (void*)&Detour_Simulate )
 				InstallHand( hand, hvt );
+			Grab().ServerTick( player, hand );
 		}
 		__except ( EXCEPTION_EXECUTE_HANDLER )
 		{
@@ -81,6 +101,7 @@ public:
 									: ( s_find ? ( s_simulate ? "on" : "on, nothing carried yet" )
 											   : "waiting for a level" ),
 			 m_byHand, m_byGaze, m_grabs, m_carrySteps );
+		Grab().LogState();
 	}
 
 private:
@@ -130,6 +151,7 @@ private:
 			Refuse( "this server.dll's player is not the one this was written for" );
 			return false;
 		}
+		Grab().Bind( vt );      // its own checks: without it, carrying is as below
 		// The originals before the detours can be reached.
 		s_find = reinterpret_cast<FindUseFn>( vt[kSlotFindUse] );
 		s_pickup = reinterpret_cast<PickupFn>( vt[kSlotPickup] );
@@ -196,6 +218,8 @@ private:
 	bool m_refused = false;
 	bool m_haveHand = false;
 	bool m_lastByHand = false;
+	bool m_haveGaze = false;
+	QAngle m_gaze = { 0, 0, 0 };
 	DWORD m_handMs = 0;
 	Vector m_palm = { 0, 0, 0 }, m_dir = { 1, 0, 0 }, m_target = { 0, 0, 0 };
 	unsigned int m_byHand = 0, m_byGaze = 0, m_grabs = 0, m_carrySteps = 0;
@@ -225,10 +249,17 @@ inline bool __fastcall OffHandUse::Detour_FindUse( void* player, void* edx, void
 		{
 			u.m_lastByHand = true;
 			++u.m_byHand;
+			if ( ent && pos )
+				Grab().NoteUse( player, *ent, *pos );
 			return true;
 		}
 	}
+	QAngle& aim = *At<QAngle>( player, kPlayerAngles );
+	const QAngle was = aim;
+	if ( u.OwnsUse() )
+		aim = u.m_gaze;
 	const bool found = s_find( player, edx, ent, pos );
+	aim = was;
 	if ( found )
 		++u.m_byGaze;
 	return found;
@@ -238,13 +269,27 @@ inline int __fastcall OffHandUse::Detour_Pickup( void* player, void* edx, void* 
 {
 	OffHandUse& u = OffUse();
 	++u.m_grabs;
-	QAngle hand;
-	if ( u.m_lastByHand && u.HandLive() &&
-		 AnglesTo( *At<Vector>( player, kPlayerEye ), u.m_target, hand ) )
+	QAngle lent = u.m_gaze;
+	if ( Grab().Live() && ent && pos )
+	{
+		// Straight at it: the way there was checked when it was chosen.
+		QAngle& aim = *At<QAngle>( player, kPlayerAngles );
+		const QAngle was = aim;
+		if ( AnglesTo( *At<Vector>( player, kPlayerEye ), *(const Vector*)pos, lent ) )
+			aim = lent;
+		const int r = s_pickup( player, edx, ent, pos );
+		aim = was;
+		if ( unsigned char* hand = *At<unsigned char*>( player, kPlayerHand ) )
+			Grab().PickedUp( player, hand, ent );
+		return r;
+	}
+	if ( u.m_lastByHand ? u.HandLive() &&
+							  AnglesTo( *At<Vector>( player, kPlayerEye ), u.m_target, lent )
+						: u.OwnsUse() )
 	{
 		QAngle& aim = *At<QAngle>( player, kPlayerAngles );
 		const QAngle was = aim;
-		aim = hand;
+		aim = lent;
 		const int r = s_pickup( player, edx, ent, pos );
 		aim = was;
 		return r;
@@ -259,6 +304,9 @@ inline int __fastcall OffHandUse::Detour_Simulate( void* motion, void* edx, void
 	OffHandUse& u = OffUse();
 	unsigned char* hand = reinterpret_cast<unsigned char*>( motion ) - kHandMotion;
 	void* player = *At<void*>( hand, kHandPlayer );
+	if ( player && Grab().Holds( hand ) )
+		return Grab().Step( player, hand, dt,
+							[&] { return s_simulate( motion, edx, controller, object, dt, linear, angular ); } );
 	const float dist = *At<float>( hand, kHandDistance );
 	if ( player && u.HandLive() && dist > 1.0f && dist < 512.0f )
 	{

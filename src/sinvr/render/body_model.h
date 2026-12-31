@@ -40,21 +40,21 @@
 #include <stdio.h>
 #include <string.h>
 #include "stereo.h"
+#include "soft_body.h"
 #include "draw_probe.h"
 #include "grip_pose.h"
 #include "skeleton_fix.h"
 #include "leg_anim.h"
+#include "body_anim.h"
 #include "../input/manual_reload.h"
 #include "../sdk/source_interfaces.h"
+#include "../sdk/hand_grab.h"
+#include "grab_glow.h"
 #include "../hooks/vtable_hook.h"
 #include "../../common/log.h"
 
 namespace sinvr {
 
-struct Matrix3x4
-{
-	float m[3][4];
-};
 
 // ---- SDK 2004 layouts, declaration order = vtable order -------------------------
 class BodyHandleEntity
@@ -109,6 +109,7 @@ public:
 
 constexpr int kBodyMethodCount = 25;
 constexpr int kBodyMaxBones = 128;
+constexpr int kBodyMaxFlex = 1024;
 
 inline const char* BodyMethodName( int i )
 {
@@ -300,11 +301,65 @@ public:
 			m_parent[i] = *(const int*)( bone + 4 );
 		}
 		m_numBones = numBones;
+		m_numFlex = *(int*)( data + 0x104 );
 		free( data );
 		memcpy( m_bindOrig, m_boneToModel, sizeof( Matrix3x4 ) * numBones );
 		memset( m_hasFix, 0, sizeof( m_hasFix ) );
+		m_fixCount = 0;
+		memset( m_haveRef, 0, sizeof( m_haveRef ) );
 		ClassifyBones();
 		return true;
+	}
+
+	// ---- FINGERS THAT REST DIFFERENTLY ------------------------------------------
+	//
+	// Every grip and the curl are turns from BLADE's rest pose. Viktor shares it;
+	// Jessica and Elexis were modelled with their fingers straighter and spread
+	// (up to 50 degrees apart, 2026-12-24), so the same turns left their hands
+	// open on the gun. The hand bones' axes do agree, and so do the knuckles
+	// within half a unit: their finger joints start from Blade's rotation, on
+	// their own offsets. `ref` is Blade's skeleton, read from blade.mdl.
+	int UseRestFingersOf( const BodyRenderable& ref )
+	{
+		int n = 0;
+		for ( int i = 0; i < m_numBones; ++i )
+		{
+			m_haveRef[i] = false;
+			if ( m_fingerOf[i] < 0 )
+				continue;
+			for ( int j = 0; j < ref.m_numBones; ++j )
+			{
+				const int p = ref.m_parent[j];
+				if ( p < 0 || _stricmp( m_boneName[i], ref.m_boneName[j] ) != 0 )
+					continue;
+				Matrix3x4 pInv;
+				BodyInvertRigid( ref.m_boneToModel[p], pInv );
+				BodyConcat( pInv, ref.m_boneToModel[j], m_refLocal[i] );
+				m_haveRef[i] = true;
+				++n;
+				break;
+			}
+		}
+		return n;
+	}
+
+	// A bone in its parent's space at rest (fingers: see above).
+	void RestLocal( int i, Matrix3x4& local ) const
+	{
+		Matrix3x4 pInv;
+		BodyInvertRigid( m_boneToModel[m_parent[i]], pInv );
+		BodyConcat( pInv, m_boneToModel[i], local );
+		if ( m_haveRef[i] )
+			for ( int r = 0; r < 3; ++r )
+				for ( int c = 0; c < 3; ++c )
+					local.m[r][c] = m_refLocal[i].m[r][c];
+	}
+	int Riders() const
+	{
+		int n = 0;
+		for ( int i = 0; i < m_numBones; ++i )
+			n += m_rides[i] ? 1 : 0;
+		return n;
 	}
 
 	// ---- HANDS ONLY -----------------------------------------------------------
@@ -391,8 +446,267 @@ public:
 		kShowArms = 2,
 		kShowFull = 3,
 	};
-	void SetShow( int level ) { m_show = level < kShowHands ? kShowHands : ( level > kShowFull ? kShowFull : level ); }
+	void SetShow( int level )
+	{
+		m_showSet = level < kShowHands ? kShowHands : ( level > kShowFull ? kShowFull : level );
+		m_show = m_third ? (int)kShowFull : m_showSet;
+	}
+	int ShowSetting() const { return m_showSet; }
+	// Seen from outside: all of the body whatever body_show says, and the head,
+	// turned the way the player's is (world angles), unless the eyes are in it.
+	void SetThirdPerson( bool on, bool head, const QAngle& headAngles )
+	{
+		m_third = on;
+		m_show = on ? (int)kShowFull : m_showSet;
+		m_drawHead = on && head;
+		m_headAngles = headAngles;
+	}
 	int Show() const { return m_show; }
+	// Seen whole, from outside: its arms must hold together (Shrug, SwingElbow,
+	// PuppetArmRoll), where in first person the hands and cuffs come first.
+	bool Outside() const { return m_puppet || ( m_third && m_torsoValid && m_show >= kShowFull ); }
+
+	// ---- MOVED BY ANIMATION (body_anim.h) -----------------------------------------
+	//
+	// The bones the clips know, as this character has them at rest.
+	void FillAnimSkeleton( AnimSkeleton& s ) const
+	{
+		s = AnimSkeleton();
+		for ( int i = 0; i < m_numBones; ++i )
+			for ( int k = 0; k < kAnimBones; ++k )
+			{
+				if ( _stricmp( m_boneName[i], AnimBoneName( k ) ) != 0 )
+					continue;
+				s.have[k] = true;
+				MatrixToQuat( m_boneToModel[i], s.bind[k] );
+				for ( int r = 0; r < 3; ++r )
+					s.at[k][r] = m_boneToModel[i].m[r][3];
+			}
+		// A character without some spine bone: it goes where its parent goes.
+		for ( int k = 1; k < kAnimBones; ++k )
+			if ( !s.have[k] )
+			{
+				s.bind[k] = s.bind[AnimBoneParent( k )];
+				memcpy( s.at[k], s.at[AnimBoneParent( k )], sizeof( s.at[k] ) );
+			}
+		s.valid = s.have[kAbPelvis] && s.have[kAbSpine] && s.have[kAbLThigh] && s.have[kAbLCalf] && s.have[kAbLFoot] &&
+				  s.have[kAbRThigh] && s.have[kAbRFoot] && s.LegLength() > 10.0f;
+	}
+	// All of the body in `pose`, standing at `feet` and facing `yawDegrees`; null to
+	// go back to following the player. `onGround`: the lower foot is set on the
+	// floor, whatever the clip's own legs make of it. Before the hands are placed:
+	// arms that hold something are solved over it.
+	void SetPuppet( const BodyPose* pose, const Vector& feet, float yawDegrees, bool onGround, float dt )
+	{
+		m_puppet = pose != nullptr && m_spine2Bone >= 0 && m_neckBone >= 0;
+		if ( !m_puppet )
+		{
+			m_puppetLift = 0.0f;
+			m_puppetLiftOk = false;
+			return;
+		}
+		Matrix3x4 root;
+		BodyAngleMatrix( QAngle{ 0.0f, yawDegrees + 90.0f, 0.0f }, feet, root );
+		float sole = 1e9f;
+		for ( int i = 0; i < m_numBones; ++i )
+		{
+			const int p = m_parent[i];
+			Matrix3x4& out = m_puppetWorld[i];
+			int k = 0;
+			while ( k < kAnimBones && _stricmp( m_boneName[i], AnimBoneName( k ) ) != 0 )
+				++k;
+			Matrix3x4 local = m_boneToModel[i];
+			if ( p >= 0 && p < i )
+			{
+				Matrix3x4 pInv;
+				BodyInvertRigid( m_boneToModel[p], pInv );
+				BodyConcat( pInv, m_boneToModel[i], local );
+			}
+			if ( k == kAnimBones )
+			{
+				BodyConcat( p >= 0 && p < i ? m_puppetWorld[p] : root, local, out );
+				continue;
+			}
+			Matrix3x4 turned;
+			QuatToMatrix( pose->q[k], turned );
+			BodyConcat( root, turned, out );
+			const float hip[3] = { pose->hip[0], pose->hip[1], pose->hip[2] };
+			const float off[3] = { local.m[0][3], local.m[1][3], local.m[2][3] };
+			float at[3];
+			if ( k == kAbPelvis || p < 0 || p >= i )
+				Transform( root, hip, at );
+			else
+				Transform( m_puppetWorld[p], off, at );
+			for ( int r = 0; r < 3; ++r )
+				out.m[r][3] = at[r];
+			if ( k == kAbLFoot || k == kAbLToe || k == kAbRFoot || k == kAbRToe )
+			{
+				const Matrix3x4& b = m_boneToModel[i];
+				const float ground[3] = { b.m[0][3], b.m[1][3], 0.0f };   // under it, at rest
+				Matrix3x4 inv;
+				BodyInvertRigid( b, inv );
+				float l[3], w[3];
+				Transform( inv, ground, l );
+				Transform( out, l, w );
+				sole = w[2] < sole ? w[2] : sole;
+			}
+		}
+		// Eased, so a run's moment in the air stays one.
+		const float want = onGround && sole < 1e8f ? feet.z - sole : 0.0f;
+		// Up out of the floor sooner than down onto it.
+		const float time = want > m_puppetLift ? 0.025f : 0.08f;
+		const float ease = m_puppetLiftOk && dt < 0.25f ? 1.0f - expf( -( dt > 0.0f ? dt : 0.0f ) / time ) : 1.0f;
+		m_puppetLift += ( want - m_puppetLift ) * ease;
+		m_puppetLiftOk = true;
+		for ( int i = 0; i < m_numBones; ++i )
+			m_puppetWorld[i].m[2][3] += m_puppetLift;
+		memcpy( m_puppetRaw, m_puppetWorld, sizeof( Matrix3x4 ) * m_numBones );
+		// The chest, for the shoulders and the soft parts; the neck for the head.
+		Matrix3x4 inv;
+		BodyInvertRigid( m_boneToModel[m_spine2Bone], inv );
+		BodyConcat( m_puppetWorld[m_spine2Bone], inv, m_torso );
+		m_lower = m_waist = m_torso;
+		for ( int r = 0; r < 3; ++r )
+			m_neckW[r] = m_puppetWorld[m_neckBone].m[r][3];
+		m_torsoValid = true;
+		m_legScale = 1.0f;
+		m_ikWeight = 0.0f;
+		m_soleValid = false;
+		m_haveHead = true;
+		m_headYaw = yawDegrees;
+	}
+	bool Puppet() const { return m_puppet; }
+	// Where the neck is, and which way the chest is (forward, left, up), posed.
+	const float* PuppetNeck() const { return m_neckW; }
+	// Where the animation itself has a hand.
+	const Matrix3x4& PuppetHand( int side ) const { return m_puppetWorld[m_handBone[side] >= 0 ? m_handBone[side] : 0]; }
+	// The puppet with nothing in its hands.
+	void PlacePuppet( const QAngle& angles )
+	{
+		m_sidePosed[0] = m_sidePosed[1] = m_upperPosed[0] = m_upperPosed[1] = false;
+		FoldHidden();
+		m_origin = Vector{ m_torso.m[0][3], m_torso.m[1][3], m_neckW[2] - 15.0f };
+		m_origin.x = m_neckW[0];
+		m_origin.y = m_neckW[1];
+		m_angles = angles;
+		m_placed = true;
+	}
+	// The shoulder blade goes a little after the hand, as a real one does: without it the
+	// whole reach is the upper arm's and the shoulder folds in. `share` 0 puts it back.
+	void Shrug( int side, const float hand[3], float share )
+	{
+		const int ua = m_upperArmBone[side], cl = ua >= 0 ? m_parent[ua] : -1;
+		if ( !Outside() || cl < 0 )
+			return;
+		if ( !m_puppet )      // the chest carries it, as it is at rest
+			for ( int i = cl; i < m_numBones; ++i )
+				BodyConcat( m_torso, m_boneToModel[i], m_puppetRaw[i] );
+		m_shrugged[side] = true;
+		const Matrix3x4& c = m_puppetRaw[cl];
+		Matrix3x4 turn;
+		float from[3], to[3];
+		for ( int k = 0; k < 3; ++k )
+		{
+			from[k] = m_puppetRaw[ua].m[k][3] - c.m[k][3];
+			to[k] = hand[k] - c.m[k][3];
+		}
+		const float lf = sqrtf( Dot3( from, from ) ), lt = sqrtf( Dot3( to, to ) );
+		if ( lf < 0.1f || lt < 0.1f )
+			return;
+		float cs = Dot3( from, to ) / ( lf * lt );
+		cs = cs > 1.0f ? 1.0f : cs < -1.0f ? -1.0f : cs;
+		const float angle = acosf( cs );
+		const float go = share * kShrugMax * tanhf( kShrugShare * angle / kShrugMax );
+		const float f = angle > 0.01f ? sinf( go ) / sinf( angle > 3.1f ? 3.1f : angle ) : 0.0f;
+		const float g = angle > 0.01f ? sinf( angle - go ) / sinf( angle > 3.1f ? 3.1f : angle ) : 1.0f;
+		float mid[3];
+		for ( int k = 0; k < 3; ++k )
+			mid[k] = from[k] / lf * g + to[k] / lt * f;
+		RotationBetween( from, mid, turn );
+		for ( int i = cl; i < m_numBones; ++i )
+		{
+			int p = i;
+			while ( p > cl )
+				p = m_parent[p];
+			if ( p != cl )
+				continue;
+			const Matrix3x4 raw = m_puppetRaw[i];
+			for ( int r = 0; r < 3; ++r )
+				for ( int q = 0; q < 4; ++q )
+				{
+					float v = q == 3 ? c.m[r][3] : 0.0f;
+					for ( int k = 0; k < 3; ++k )
+						v += turn.m[r][k] * ( raw.m[k][q] - ( q == 3 ? c.m[k][3] : 0.0f ) );
+					m_puppetWorld[i].m[r][q] = v;
+				}
+		}
+	}
+	// An arm posed on the gun, let go of it: `w` = 1 is the animation's own arm. Joint
+	// by joint, so it swings down from the shoulder and keeps its length. After the
+	// hand has been posed, every time it has.
+	void LetGo( int side, float w )
+	{
+		if ( !m_puppet || w <= 0.0f || side < 0 || side > 1 )
+			return;
+		const int ua = m_upperArmBone[side];
+		if ( ua < 0 )
+			return;
+		w = w > 1.0f ? 1.0f : w;
+		const char letter = side ? 'R' : 'L';
+		for ( int i = 0; i < m_numBones; ++i )
+			m_tmp[i] = m_boneToWorld[i];
+		{
+			const int hb = m_handBone[side], cl = m_parent[ua];
+			if ( hb >= 0 && cl >= 0 )
+			{
+				const float at[3] = { m_tmp[hb].m[0][3], m_tmp[hb].m[1][3], m_tmp[hb].m[2][3] };
+				Shrug( side, at, 1.0f - w );
+				m_boneToWorld[cl] = m_puppetWorld[cl];
+			}
+		}
+		for ( int i = 0; i < m_numBones; ++i )
+		{
+			const int p = m_parent[i];
+			if ( p < 0 || p >= i || SideOf( m_boneName[i] ) != letter || !( i == ua || IsHandPart( i ) ) )
+				continue;
+			Matrix3x4 inv, on, off, turned;
+			BodyInvertRigid( m_tmp[p], inv );
+			BodyConcat( inv, m_tmp[i], on );
+			BodyInvertRigid( m_puppetWorld[p], inv );
+			BodyConcat( inv, m_puppetWorld[i], off );
+			AnimQuat a, b;
+			MatrixToQuat( on, a );
+			MatrixToQuat( off, b );
+			QuatToMatrix( QBlend( a, b, w ), turned );
+			for ( int k = 0; k < 3; ++k )
+				turned.m[k][3] = on.m[k][3] + ( off.m[k][3] - on.m[k][3] ) * w;
+			BodyConcat( m_boneToWorld[p], turned, m_boneToWorld[i] );
+		}
+		m_sidePosed[side] = m_upperPosed[side] = true;
+		FoldHidden();
+	}
+	static void MatrixToQuat( const Matrix3x4& m, AnimQuat& q )
+	{
+		const float t = m.m[0][0] + m.m[1][1] + m.m[2][2];
+		if ( t > 0.0f )
+		{
+			const float s = sqrtf( t + 1.0f ) * 2.0f;
+			q.w = 0.25f * s;
+			q.x = ( m.m[2][1] - m.m[1][2] ) / s;
+			q.y = ( m.m[0][2] - m.m[2][0] ) / s;
+			q.z = ( m.m[1][0] - m.m[0][1] ) / s;
+			return;
+		}
+		const int i = m.m[0][0] > m.m[1][1] ? ( m.m[0][0] > m.m[2][2] ? 0 : 2 ) : ( m.m[1][1] > m.m[2][2] ? 1 : 2 );
+		const int j = ( i + 1 ) % 3, k = ( i + 2 ) % 3;
+		const float s = sqrtf( 1.0f + m.m[i][i] - m.m[j][j] - m.m[k][k] ) * 2.0f;
+		float v[3];
+		v[i] = 0.25f * s;
+		v[j] = ( m.m[j][i] + m.m[i][j] ) / s;
+		v[k] = ( m.m[k][i] + m.m[i][k] ) / s;
+		q.w = ( m.m[k][j] - m.m[j][k] ) / s;
+		q.x = v[0]; q.y = v[1]; q.z = v[2];
+	}
 
 	// The body under the head, for full body: the neck in world space and the
 	// body's world yaw (body_yaw.h). Blade faces -y in his model space, so his
@@ -401,21 +715,27 @@ public:
 	// Three pieces, so the feet can stay planted while the head moves:
 	//   lower (pelvis, legs)  upright, standing on the planted feet --
 	//                          `feetOffset` is world x/y from the neck to them;
-	//   waist (Spine, Spine1) bent at the hip joint to reach the neck;
-	//   chest (Spine2 and up) the same, plus curled back `backDeg` about
-	//                          Spine2 when looking down, so it clears the view.
-	// The neck always lands on `neck`.
+	//   waist (Spine, Spine1) and chest (Spine2 and up) bent at the hip joint
+	//                          to reach the neck.
+	// `backDeg` then leans waist and chest back from the hips, neck and all, for
+	// looking down. (Until 2.0.0 the chest curled about Spine2 with the neck
+	// held in place, which pushed the belly out instead of leaning.)
 	void SetTorso( const Vector& neck, float yawDegrees, bool valid,
 				   const float* feetOffset = nullptr, float backDeg = 0.0f )
 	{
+		m_shrugged[0] = m_shrugged[1] = false;
 		m_torsoValid = valid && m_neckBone >= 0;
 		if ( !m_torsoValid )
 			return;
+		m_yaw = yawDegrees;
+		m_backDeg = backDeg;
+		m_neckIn = neck;
+		m_canFold = false;
 		Matrix3x4 R;
 		const QAngle a = { 0.0f, yawDegrees + 90.0f, 0.0f };
 		BodyAngleMatrix( a, Vector{ 0.0f, 0.0f, 0.0f }, R );
 		const Matrix3x4& bn = m_boneToModel[m_neckBone];
-		const float n[3] = { neck.x, neck.y, neck.z };
+		float n[3] = { neck.x, neck.y, neck.z };
 		for ( int r = 0; r < 3; ++r )
 			m_neckW[r] = n[r];
 		const float Nb[3] = { bn.m[0][3], bn.m[1][3], bn.m[2][3] };
@@ -426,12 +746,11 @@ public:
 			// No spine to bend: one rigid piece on the neck, as before.
 			Place( R, Nb, n, m_torso );
 			m_lower = m_waist = m_torso;
+			m_hipZ = m_lower.m[2][3] + Nb[2];
 			return;
 		}
 		const Matrix3x4& js = m_boneToModel[m_spineBone];
-		const Matrix3x4& cs = m_boneToModel[m_spine2Bone];
 		const float J[3] = { js.m[0][3], js.m[1][3], js.m[2][3] };
-		const float C[3] = { cs.m[0][3], cs.m[1][3], cs.m[2][3] };
 
 		// Lower body: upright, the bind neck's column over the planted feet,
 		// raised by what leaning over drops the neck, so the hips stay put.
@@ -447,33 +766,34 @@ public:
 		Place( R, Nb, lowerNeck, m_lower );
 		float Jw[3];
 		Transform( m_lower, J, Jw );
+		m_hipZ = Jw[2];
+		m_canFold = true;
 
-		// The chest's curl back: about Blade's side axis (model x; he faces
-		// -y, so turning the top toward +y is back).
-		Matrix3x4 B = {};
+		// The neck, leaned back about the hip joint, away from the way he faces.
 		{
-			const float t = -backDeg * 0.01745329252f, c = cosf( t ), sn = sinf( t );
-			B.m[0][0] = 1.0f;
-			B.m[1][1] = c; B.m[1][2] = -sn;
-			B.m[2][1] = sn; B.m[2][2] = c;
+			const float t = backDeg * 0.01745329252f, c = cosf( t ), sn = sinf( t );
+			const float fx0 = cosf( yawDegrees * 0.01745329252f ), fy0 = sinf( yawDegrees * 0.01745329252f );
+			const float ox = n[0] - Jw[0], oy = n[1] - Jw[1], oz = n[2] - Jw[2];
+			const float a = ox * fx0 + oy * fy0;
+			const float a2 = a * c - oz * sn;
+			n[0] += ( a2 - a ) * fx0;
+			n[1] += ( a2 - a ) * fy0;
+			n[2] = Jw[2] + oz * c + a * sn;
+			for ( int r = 0; r < 3; ++r )
+				m_neckW[r] = n[r];
 		}
-		// Hip joint to neck with the chest curled, then the bend that points
-		// it at the real neck.
-		float CN[3], BCN[3], v[3], Rv[3];
+
+		// Hip joint to neck, then the bend that points it at the real neck.
+		float v[3], Rv[3];
 		for ( int k = 0; k < 3; ++k )
-			CN[k] = Nb[k] - C[k];
-		Rotate( B, CN, BCN );
-		for ( int k = 0; k < 3; ++k )
-			v[k] = C[k] - J[k] + BCN[k];
+			v[k] = Nb[k] - J[k];
 		Rotate( R, v, Rv );
 		const float target[3] = { n[0] - Jw[0], n[1] - Jw[1], n[2] - Jw[2] };
-		Matrix3x4 W;
+		Matrix3x4 W, WR;
 		RotationBetween( Rv, target, W );
-		Matrix3x4 WR, WRB;
 		BodyConcat( W, R, WR );
-		BodyConcat( WR, B, WRB );
 		Place( WR, J, Jw, m_waist );
-		Place( WRB, Nb, n, m_torso );
+		Place( WR, Nb, n, m_torso );
 	}
 
 	// Rotation `rot` (its translation ignored) placed so model point `from`
@@ -532,6 +852,415 @@ public:
 	const Matrix3x4& SegmentOf( int i ) const
 	{
 		return m_seg[i] == 2 ? m_torso : ( m_seg[i] == 1 ? m_waist : m_lower );
+	}
+
+	// ---- FEET ON THE FLOOR ------------------------------------------------------
+	//
+	// The body hangs from the player's neck, and a neck long enough to look right
+	// puts the feet under the floor (the game's eye is 64 units up, Blade's own is
+	// 67). So the legs are scaled up and down between the hip joint, which stays
+	// put, and the floor, where the lower foot of this frame's pose is set down:
+	// k = (hip - floor) / (hip - sole). From the Tomb Raider: Legend mod's full
+	// body, where the same thing holds the feet still in a crouch. Seen from
+	// above, shorter legs do not show. After SetTorso and SetLegPose.
+	//
+	// `standNeck` is how high the neck is over the floor when standing, and
+	// `crouch` how far down from there the player is (CrouchAmount). From there on
+	// the body folds and the legs are solved: see Fold and SolveLegs.
+	void SetFloor( float floorZ, bool valid, float dt, float standNeck = 0.0f, float crouch = 0.0f,
+				   float walking = 0.0f )
+	{
+		m_legScale = 1.0f;
+		m_ikWeight = 0.0f;
+		if ( !valid || !m_torsoValid )
+		{
+			m_soleValid = false;
+			return;
+		}
+		const Matrix3x4 upright = m_lower;
+		const bool fold = crouch > 0.0f && m_canFold;
+		if ( fold )
+			Fold( floorZ, crouch );
+		// The lowest of both heels and toes, in the lower body's own space.
+		float sole = 1e9f, soleOf[2] = { 1e9f, 1e9f };
+		for ( int i = 0; i < m_numBones; ++i )
+		{
+			const int leg = m_legOf[i];
+			if ( leg < 0 )
+				continue;
+			PoseLegModel( i );
+			const int part = leg % 4;     // thigh, calf, foot, toe
+			if ( part < 2 )
+				continue;
+			const Matrix3x4& b = m_boneToModel[i];
+			const float ground[3] = { b.m[0][3], b.m[1][3], 0.0f };   // under it, at rest
+			Matrix3x4 inv;
+			BodyInvertRigid( b, inv );
+			float l[3], p[3];
+			Transform( inv, ground, l );
+			Transform( m_legModel[i], l, p );
+			sole = p[2] < sole ? p[2] : sole;
+			soleOf[leg / 4] = p[2] < soleOf[leg / 4] ? p[2] : soleOf[leg / 4];
+		}
+		if ( sole > 1e8f )
+			return;
+		// Eased, so the moment of a run with both feet up does not pull them down.
+		const float k = m_soleValid && dt > 0.0f && dt < 0.25f ? 1.0f - expf( -dt / 0.1f ) : 1.0f;
+		m_sole += ( sole - m_sole ) * k;
+		m_soleValid = true;
+		if ( fold )
+			SolveLegs( floorZ, standNeck, crouch, walking, upright, soleOf );
+		const float legs = m_hipZ - ( m_lower.m[2][3] + m_sole );
+		if ( legs < 1.0f )
+			return;
+		const float s = ( m_hipZ - floorZ ) / legs;
+		m_legScale = s < kLegScaleMin ? kLegScaleMin : ( s > kLegScaleMax ? kLegScaleMax : s );
+	}
+	float LegScale() const { return m_legScale; }
+
+	// 0 standing .. 1 a full crouch, from the neck's height over the floor now and
+	// standing. The first few units are a slouch or a step's bob, not a crouch.
+	static float CrouchAmount( float neckHeight, float standNeck )
+	{
+		const float c = ( standNeck - neckHeight - 4.0f ) / 26.0f;
+		return c < 0.0f ? 0.0f : ( c > 1.0f ? 1.0f : c );
+	}
+
+	// ---- CROUCHING ----------------------------------------------------------------
+	//
+	// Upright, the hips hang 20 units below the neck, and in a crouch the neck is
+	// 19 above the floor: the hips were IN it, and no leg can fix that. So the body
+	// folds as anyone's does: the hips go back and the chest tips forward over the
+	// knees, as far as it takes to keep the hips kHipMin off the floor. The neck
+	// stays under the player's head throughout.
+	void Fold( float floorZ, float crouch )
+	{
+		const Matrix3x4& bn = m_boneToModel[m_neckBone];
+		const Matrix3x4& js = m_boneToModel[m_spineBone];
+		const float Nb[3] = { bn.m[0][3], bn.m[1][3], bn.m[2][3] };
+		const float J[3] = { js.m[0][3], js.m[1][3], js.m[2][3] };
+		const float v[3] = { Nb[0] - J[0], Nb[1] - J[1], Nb[2] - J[2] };
+		const float S = sqrtf( v[0] * v[0] + v[1] * v[1] + v[2] * v[2] );
+		const float yr = m_yaw * 0.01745329252f, fx = cosf( yr ), fy = sinf( yr );
+		const float c = crouch * crouch * ( 3.0f - 2.0f * crouch );
+
+		// The lean: some with any crouch, more if the hips would be too low.
+		const float room = ( m_neckIn.z - floorZ - kHipMin ) / S;
+		const float need = acosf( room < 0.0f ? 0.0f : ( room > 1.0f ? 1.0f : room ) );
+		float lean = kFoldEasy * c;
+		// Eased together, so the one taking over from the other does not show.
+		const float d = lean - need, soft = 0.12f * c;
+		lean = 0.5f * ( lean + need + sqrtf( d * d + soft * soft ) ) - 0.5f * soft * ( 1.0f - c );
+		lean = lean > kFoldMax ? kFoldMax : lean;
+		// Looking down leans back while standing; folded there is no belly to clear.
+		lean -= m_backDeg * 0.01745329252f * ( 1.0f - c );
+
+		// Hips: under the planted column, then back by the lean.
+		float Jw[3];
+		Transform( m_lower, J, Jw );
+		float hx = Jw[0] - fx * S * sinf( lean > 0.0f ? lean : 0.0f );
+		float hy = Jw[1] - fy * S * sinf( lean > 0.0f ? lean : 0.0f );
+		float dx = m_neckIn.x - hx, dy = m_neckIn.y - hy;
+		float far2 = sqrtf( dx * dx + dy * dy );
+		const float most = S * sinf( kFoldMax );
+		if ( far2 > most )     // the head is out past where the feet could hold it
+		{
+			hx = m_neckIn.x - dx * most / far2;
+			hy = m_neckIn.y - dy * most / far2;
+			far2 = most;
+		}
+		float n[3] = { m_neckIn.x, m_neckIn.y, m_neckIn.z };
+		const float hz = n[2] - sqrtf( S * S - far2 * far2 );
+		if ( lean < 0.0f )     // still leaning back: the neck goes, not the hips
+		{
+			n[0] += fx * S * sinf( lean );
+			n[1] += fy * S * sinf( lean );
+			n[2] = hz + S * cosf( lean );
+		}
+		const float to[3] = { hx, hy, hz };
+		for ( int r = 0; r < 3; ++r )
+			m_neckW[r] = n[r];
+
+		Matrix3x4 R, W, WR;
+		BodyAngleMatrix( QAngle{ 0.0f, m_yaw + 90.0f, 0.0f }, Vector{ 0.0f, 0.0f, 0.0f }, R );
+		float Rv[3];
+		Rotate( R, v, Rv );
+		const float target[3] = { n[0] - to[0], n[1] - to[1], n[2] - to[2] };
+		RotationBetween( Rv, target, W );
+		BodyConcat( W, R, WR );
+		Place( WR, J, to, m_waist );
+		Place( WR, Nb, n, m_torso );
+		Place( R, J, to, m_lower );
+		m_hipZ = to[2];
+		// The pelvis tips part of the way, so the waist does not take all the bend.
+		const float half[3] = { Rv[0] + ( target[0] - Rv[0] ) * kPelvisTilt,
+								Rv[1] + ( target[1] - Rv[1] ) * kPelvisTilt,
+								Rv[2] + ( target[2] - Rv[2] ) * kPelvisTilt };
+		RotationBetween( Rv, half, W );
+		BodyConcat( W, R, WR );
+		Place( WR, J, to, m_pelvis );
+	}
+
+	// Two bones from each hip to where the animation puts that foot, on the floor.
+	// `upright` is the unfolded lower body: the feet stay under it, planted.
+	void SolveLegs( float floorZ, float standNeck, float crouch, float walking,
+					const Matrix3x4& upright, const float soleOf[2] )
+	{
+		int bone[kLegBoneCount];
+		for ( int k = 0; k < kLegBoneCount; ++k )
+			bone[k] = -1;
+		for ( int i = 0; i < m_numBones; ++i )
+			if ( m_legOf[i] >= 0 )
+				bone[m_legOf[i]] = i;
+		for ( int k = 0; k < kLegBoneCount; ++k )
+			if ( bone[k] < 0 && k % 4 != 3 )
+				return;
+		const float yr = m_yaw * 0.01745329252f;
+		const float f[3] = { cosf( yr ), sinf( yr ), 0.0f };
+		const float c = crouch * crouch * ( 3.0f - 2.0f * crouch );
+		// The legs keep the length they stand at.
+		const Matrix3x4& js = m_boneToModel[m_spineBone];
+		const float torso = m_boneToModel[m_neckBone].m[2][3] - js.m[2][3];
+		float len = ( standNeck - torso ) / js.m[2][3];
+		len = len < 0.6f ? 0.6f : ( len > kLegScaleMax ? kLegScaleMax : len );
+		// The feet come back a little under the weight.
+		const float hipBack = ( upright.m[0][3] - m_lower.m[0][3] ) * f[0] + ( upright.m[1][3] - m_lower.m[1][3] ) * f[1];
+
+		for ( int side = 0; side < 2; ++side )
+		{
+			const int t = side * 4;
+			Matrix3x4 A[4];     // the animated leg, in the world
+			for ( int k = 0; k < 4; ++k )
+				if ( bone[t + k] >= 0 )
+					BodyConcat( upright, m_legModel[bone[t + k]], A[k] );
+			// The ankle: as high over the floor as its own sole says, and lifted off
+			// it only by walking (the idle's two feet are not level on this pelvis).
+			const float lift = ( soleOf[side] - m_sole ) * walking;
+			float ankle[3] = { A[2].m[0][3] - f[0] * hipBack * kFeetBack, A[2].m[1][3] - f[1] * hipBack * kFeetBack,
+							   floorZ + ( m_legModel[bone[t + 2]].m[2][3] - soleOf[side] ) + ( lift > 0.0f ? lift : 0.0f ) };
+			const Matrix3x4& tb = m_boneToModel[bone[t]];
+			const float hipModel[3] = { tb.m[0][3], tb.m[1][3], tb.m[2][3] };
+			float hip[3];
+			Transform( m_pelvis, hipModel, hip );
+
+			float upper[3], lower[3], line[3], la = 0, lb = 0, D = 0;
+			for ( int r = 0; r < 3; ++r )
+			{
+				upper[r] = A[1].m[r][3] - A[0].m[r][3];
+				lower[r] = A[2].m[r][3] - A[1].m[r][3];
+				line[r] = ankle[r] - hip[r];
+				la += upper[r] * upper[r];
+				lb += lower[r] * lower[r];
+				D += line[r] * line[r];
+			}
+			la = sqrtf( la );
+			lb = sqrtf( lb );
+			D = sqrtf( D );
+			if ( la < 1.0f || lb < 1.0f || D < 0.5f )
+				return;
+			float a = la * len, b = lb * len;
+			if ( D > ( a + b ) * 0.998f )      // out of reach: longer rather than off the floor
+			{
+				const float s = D / ( ( a + b ) * 0.998f );
+				a *= s;
+				b *= s;
+			}
+			const float shortest = fabsf( a - b ) + 0.5f;
+			const float Dk = D < shortest ? shortest : D;
+			for ( int r = 0; r < 3; ++r )
+				line[r] /= D;
+
+			// The knee's side: the animation's own while nearly standing, forward and
+			// a little out and up in a crouch.
+			const float out = side == 0 ? 1.0f : -1.0f;
+			float pole[3], anim[3] = {}, along = 0, al = 0, AL[3], ALl = 0;
+			for ( int r = 0; r < 3; ++r )
+			{
+				AL[r] = A[2].m[r][3] - A[0].m[r][3];
+				ALl += AL[r] * AL[r];
+			}
+			ALl = sqrtf( ALl );
+			for ( int r = 0; r < 3; ++r )
+				along += upper[r] * AL[r] / ALl;
+			for ( int r = 0; r < 3; ++r )
+			{
+				anim[r] = upper[r] - AL[r] / ALl * along;
+				al += anim[r] * anim[r];
+			}
+			al = sqrtf( al );
+			pole[0] = f[0] - f[1] * out * 0.35f;
+			pole[1] = f[1] + f[0] * out * 0.35f;
+			pole[2] = 0.45f;
+			for ( int r = 0; r < 3; ++r )
+				pole[r] = pole[r] * ( 0.15f + c ) + ( al > 0.01f ? anim[r] / al : 0.0f ) * ( 1.0f - c );
+			float pd = pole[0] * line[0] + pole[1] * line[1] + pole[2] * line[2], pl = 0;
+			for ( int r = 0; r < 3; ++r )
+			{
+				pole[r] -= line[r] * pd;
+				pl += pole[r] * pole[r];
+			}
+			pl = sqrtf( pl );
+			if ( pl < 1e-3f )
+				return;
+			const float x = ( a * a - b * b + Dk * Dk ) / ( 2.0f * Dk );
+			const float y = sqrtf( a * a > x * x ? a * a - x * x : 0.0f );
+			float knee[3], nu[3], nl[3];
+			for ( int r = 0; r < 3; ++r )
+			{
+				knee[r] = hip[r] + line[r] * x + pole[r] / pl * y;
+				nu[r] = knee[r] - hip[r];
+				nl[r] = ankle[r] - knee[r];
+			}
+			Aim( A[0], upper, nu, hip, m_legIK[t] );
+			Aim( A[1], lower, nl, knee, m_legIK[t + 1] );
+			m_legIK[t + 2] = A[2];
+			for ( int r = 0; r < 3; ++r )
+				m_legIK[t + 2].m[r][3] = ankle[r];
+			if ( bone[t + 3] >= 0 )
+			{
+				m_legIK[t + 3] = A[3];
+				for ( int r = 0; r < 3; ++r )
+					m_legIK[t + 3].m[r][3] += ankle[r] - A[2].m[r][3];
+			}
+		}
+		const float w = crouch / 0.25f > 1.0f ? 1.0f : crouch / 0.25f;
+		m_ikWeight = w * w * ( 3.0f - 2.0f * w );
+	}
+
+	// Bone `from`, whose length runs along `was`, turned to run along `now` from
+	// `at` and stretched to its length.
+	static void Aim( const Matrix3x4& from, const float was[3], const float now[3], const float at[3],
+					 Matrix3x4& out )
+	{
+		Matrix3x4 W;
+		RotationBetween( was, now, W );
+		BodyConcat( W, from, out );
+		const float lw = sqrtf( was[0] * was[0] + was[1] * was[1] + was[2] * was[2] );
+		const float ln = sqrtf( now[0] * now[0] + now[1] * now[1] + now[2] * now[2] );
+		const float k = ln / lw - 1.0f;
+		for ( int c = 0; c < 3; ++c )
+		{
+			const float d = ( out.m[0][c] * now[0] + out.m[1][c] * now[1] + out.m[2][c] * now[2] ) / ( ln * ln );
+			for ( int r = 0; r < 3; ++r )
+				out.m[r][c] += now[r] * d * k;
+		}
+		for ( int r = 0; r < 3; ++r )
+			out.m[r][3] = at[r];
+	}
+
+	// The women's soft parts (soft_body.h): once a frame, after SetTorso. `bob`
+	// is a walking step's lift, which the hanging torso does not have itself.
+	void UpdateSoft( float dt, float yawDegrees, float bob, float limitDeg, float squish, int amount )
+	{
+		// The high amount is the one the angle and squish were tuned at.
+		static const float kShown[kSoftAmounts] = { 0.0f, 0.42f, 0.68f, 1.0f, 1.26f };
+		amount = amount < 0 ? 0 : amount >= kSoftAmounts ? kSoftAmounts - 1 : amount;
+		if ( amount == kSoftOff )
+			limitDeg = 0.0f;
+		float turn = yawDegrees - m_softYaw;
+		turn -= 360.0f * floorf( ( turn + 180.0f ) / 360.0f );
+		m_softYaw = yawDegrees;
+		const bool jump = fabsf( turn ) > 10.0f && fabsf( turn ) > 900.0f * dt;   // snap turn
+		for ( int k = 0; k < 2; ++k )
+		{
+			if ( m_softBone[k] < 0 )
+				continue;
+			if ( !m_torsoValid || m_show < kShowFull )
+			{
+				m_softPart[k].Reset();
+				continue;
+			}
+			float p[3], t[3];
+			Transform( m_torso, m_softPivot[k], p );
+			Transform( m_torso, m_softTip[k], t );
+			p[2] += bob;
+			t[2] += bob;
+			m_softPart[k].Update( p, t, dt, jump, limitDeg, squish, kShown[amount] );
+			m_softPart[k].Lift( -bob );
+			m_softMax = fabsf( m_softPart[k].Degrees() ) > m_softMax ? fabsf( m_softPart[k].Degrees() ) : m_softMax;
+		}
+		// The glutes, from the pose just made (a puppet) or the last one drawn.
+		const float yaw = yawDegrees * 0.01745329252f;
+		const float left[3] = { -sinf( yaw ), cosf( yaw ), 0.0f }, back[3] = { -cosf( yaw ), -sinf( yaw ), 0.0f };
+		for ( int k = 0; k < 2; ++k )
+		{
+			if ( m_gluteBone[k] < 0 )
+				continue;
+			const Matrix3x4* const w = m_puppet ? m_puppetWorld : m_boneToWorld;
+			if ( !m_torsoValid || m_show < kShowFull || ( !m_puppet && !m_gluteDrawn ) )
+			{
+				m_glute[k].Reset();
+				continue;
+			}
+			float on[2][3];
+			const int by[2] = { m_parent[m_gluteBone[k]], m_thighBone[k] };
+			const Matrix3x4& g = m_boneToModel[m_gluteBone[k]];
+			const float c[3] = { g.m[0][3], g.m[1][3], g.m[2][3] };
+			for ( int i = 0; i < 2; ++i )
+			{
+				Matrix3x4 inv, skin;
+				BodyInvertRigid( m_boneToModel[by[i]], inv );
+				BodyConcat( w[by[i]], inv, skin );
+				Transform( skin, c, on[i] );
+				on[i][2] += bob;
+			}
+			m_glute[k].Update( on[0], on[1], left, back, dt, jump, amount );
+			const float* o = m_glute[k].Offset();
+			const float len = sqrtf( o[0] * o[0] + o[1] * o[1] + o[2] * o[2] );
+			m_gluteMax = len > m_gluteMax ? len : m_gluteMax;
+		}
+	}
+	bool HasGlutes() const { return m_gluteBone[0] >= 0 && m_gluteBone[1] >= 0; }
+	float GluteMax() const { return m_gluteMax; }
+	// The glute bones: between the pelvis and the thigh in the measure their skin was
+	// taken from them, so at rest nothing shows, and the spring's offset on top.
+	void PoseGlutes()
+	{
+		m_gluteDrawn = ( m_show >= kShowFull && m_torsoValid ) || m_puppet;
+		for ( int k = 0; k < 2; ++k )
+		{
+			const int g = m_gluteBone[k];
+			if ( g < 0 )
+				continue;
+			constexpr float kThigh = 0.12f;       // kGluteThigh in blade_vr.h
+			Matrix3x4 inv, skin[2], both;
+			const int by[2] = { m_parent[g], m_thighBone[k] };
+			for ( int i = 0; i < 2; ++i )
+			{
+				BodyInvertRigid( m_boneToModel[by[i]], inv );
+				BodyConcat( m_boneToWorld[by[i]], inv, skin[i] );
+			}
+			for ( int r = 0; r < 3; ++r )
+				for ( int c = 0; c < 4; ++c )
+					both.m[r][c] = skin[0].m[r][c] * ( 1.0f - kThigh ) + skin[1].m[r][c] * kThigh;
+			BodyConcat( both, m_boneToModel[g], m_boneToWorld[g] );
+			if ( m_gluteDrawn )
+				for ( int r = 0; r < 3; ++r )
+					m_boneToWorld[g].m[r][3] += m_glute[k].Offset()[r];
+		}
+	}
+	bool HasSoft() const { return m_softBone[0] >= 0 || m_softBone[1] >= 0; }
+	float SoftDeg( int k ) const { return fabsf( m_softPart[k].Degrees() ); }
+	float SoftMax() const { return m_softMax; }
+
+	// One leg bone in the lower body's model space: its parent's pose, its own
+	// bind offset, the animation's local rotation. Parents come first.
+	void PoseLegModel( int i )
+	{
+		const int p = m_parent[i];
+		if ( !m_legOn || p < 0 || p >= i )
+		{
+			m_legModel[i] = m_boneToModel[i];
+			return;
+		}
+		const Matrix3x4& parentModel = ( m_legOf[p] >= 0 ) ? m_legModel[p] : m_boneToModel[p];
+		Matrix3x4 pInv, bindLocal, local;
+		BodyInvertRigid( m_boneToModel[p], pInv );
+		BodyConcat( pInv, m_boneToModel[i], bindLocal );
+		QuatToMatrix( m_legPose[m_legOf[i]], local );
+		for ( int r = 0; r < 3; ++r )
+			local.m[r][3] = bindLocal.m[r][3];
+		BodyConcat( parentModel, local, m_legModel[i] );
 	}
 
 	// How far Blade's feet hang below his neck in the bind pose (model units).
@@ -686,9 +1415,8 @@ public:
 				// A finger joint: its bind-pose LOCAL transform, then the curl
 				// about its own z, on top of the (already posed) parent. Source
 				// stores parents before children, so the parent is done.
-				Matrix3x4 parentInv, local, curled, rz;
-				BodyInvertRigid( m_boneToModel[m_parent[i]], parentInv );
-				BodyConcat( parentInv, m_boneToModel[i], local );
+				Matrix3x4 local, curled, rz;
+				RestLocal( i, local );
 				CurlMatrix( m_curl[emptyGun ? 1 : 0], m_fingerOf[i], m_fingerSeg[i], rz );
 				BodyConcat( local, rz, curled );
 				BodyConcat( m_boneToWorld[m_parent[i]], curled, m_boneToWorld[i] );
@@ -1045,9 +1773,8 @@ public:
 			const int p = m_parent[i];
 			if ( m_fingerOf[i] >= 0 && p >= 0 && p < i )
 			{
-				Matrix3x4 pInv, bindLocal, jm, posed;
-				BodyInvertRigid( m_boneToModel[p], pInv );
-				BodyConcat( pInv, m_boneToModel[i], bindLocal );
+				Matrix3x4 bindLocal, jm, posed;
+				RestLocal( i, bindLocal );
 				const int f = m_fingerOf[i];
 				const float extra = ( f == 1 ) ? triggerPull * triggerDeg : 0.0f;
 				JointMatrix( f, h.joints[f][m_fingerSeg[i]], extra, jm );
@@ -1121,11 +1848,15 @@ public:
 		}
 		return false;
 	}
+	// The skeleton tool's moves are Blade's; the others keep their own joints.
+	void SetBladeSkeleton( bool on ) { m_bladeSkeleton = on; }
 	// The skeleton tool's joint moves (skeleton_fix.h). Rebuilds the bind pose
 	// the posing uses from the file's original, every time the file changes.
 	// Returns how many bones moved.
 	int ApplySkeleton( const SkeletonFix& sk )
 	{
+		if ( !m_bladeSkeleton )
+			return 0;
 		memcpy( m_boneToModel, m_bindOrig, sizeof( Matrix3x4 ) * m_numBones );
 		memset( m_hasFix, 0, sizeof( m_hasFix ) );
 		m_fixCount = 0;
@@ -1167,9 +1898,11 @@ public:
 	}
 
 	int HandBone( int side ) const { return m_handBone[side]; }
+	int ParentOf( int i ) const { return i >= 0 && i < m_numBones ? m_parent[i] : -1; }
 	// For the tool's snapshot: Blade's bones exactly as last posed.
 	const char* BoneName( int i ) const { return m_boneName[i]; }
 	const Matrix3x4& BoneWorld( int i ) const { return m_boneToWorld[i]; }
+	const Matrix3x4& BindOf( int i ) const { return m_boneToModel[i]; }
 	int GunMapped( int side, bool mirror = false ) const
 	{
 		const int h = m_handBone[side];
@@ -1190,6 +1923,12 @@ public:
 	// hidden can show however far apart the hands are.
 	void ShoulderPoint( int side, float S[3] ) const
 	{
+		if ( ( m_puppet || ( m_shrugged[side] && Outside() ) ) && m_upperArmBone[side] >= 0 )
+		{
+			for ( int k = 0; k < 3; ++k )
+				S[k] = m_puppetWorld[m_upperArmBone[side]].m[k][3];
+			return;
+		}
 		if ( m_show >= kShowFull && m_torsoValid && m_upperArmBone[side] >= 0 )
 		{
 			const Matrix3x4& u = m_boneToModel[m_upperArmBone[side]];
@@ -1207,6 +1946,56 @@ public:
 			S[k] = h[k] + br[k] * sgn * m_arm.out - bf[k] * m_arm.back -
 				   ( k == 2 ? m_arm.down : 0.0f );
 	}
+
+	// An animated character's upper arm: swung from where the shoulder blade holds it,
+	// and rolled only as far as the elbow's own bend asks. By the forearm, as in first
+	// person, the hand's whole roll arrives at the shoulder and wrings it.
+	void PuppetArmRoll( int side, const float along[3], float y[3] ) const
+	{
+		const int ua = m_upperArmBone[side], fa = m_forearmBone[side], cl = m_parent[ua];
+		if ( cl < 0 )
+			return;
+		float x[3] = { along[0], along[1], along[2] };
+		const float l = sqrtf( Dot3( x, x ) );
+		if ( l < 0.01f )
+			return;
+		for ( int k = 0; k < 3; ++k )
+			x[k] /= l;
+		Matrix3x4 inv, local, rest, swing, held;
+		BodyInvertRigid( m_boneToModel[cl], inv );
+		BodyConcat( inv, m_boneToModel[ua], local );
+		BodyConcat( m_puppetWorld[cl], local, rest );
+		const float rx[3] = { rest.m[0][0], rest.m[1][0], rest.m[2][0] };
+		RotationBetween( rx, x, swing );
+		BodyConcat( swing, rest, held );
+		for ( int k = 0; k < 3; ++k )
+			y[k] = held.m[k][1];
+		// The hinge: across both bones at rest, and across both now.
+		const Matrix3x4 &bu = m_boneToModel[ua], &bf = m_boneToModel[fa], &f = m_boneToWorld[fa];
+		const float b0[3] = { bu.m[0][0], bu.m[1][0], bu.m[2][0] }, b1[3] = { bf.m[0][0], bf.m[1][0], bf.m[2][0] };
+		const float f1[3] = { f.m[0][0], f.m[1][0], f.m[2][0] };
+		float h0[3], h[3], hl[3], hw[3];
+		Cross( b0, b1, h0 );
+		Cross( x, f1, h );
+		const float s0 = sqrtf( Dot3( h0, h0 ) ), s = sqrtf( Dot3( h, h ) );
+		if ( s0 < 0.02f || s < 0.02f )
+			return;
+		for ( int c = 0; c < 3; ++c )
+			hl[c] = ( bu.m[0][c] * h0[0] + bu.m[1][c] * h0[1] + bu.m[2][c] * h0[2] ) / s0;
+		Rotate( held, hl, hw );
+		float side3[3];
+		Cross( hw, h, side3 );
+		float a = atan2f( Dot3( side3, x ), Dot3( hw, h ) );
+		const float bent = s > 0.5f ? 1.0f : s / 0.5f;
+		a = kArmRollMax * tanhf( a * kArmRollShare / kArmRollMax ) * bent * bent * ( 3.0f - 2.0f * bent );
+		float z[3];
+		Cross( x, y, z );
+		const float ca = cosf( a ), sa = sinf( a );
+		for ( int k = 0; k < 3; ++k )
+			y[k] = y[k] * ca + z[k] * sa;
+	}
+	static constexpr float kArmRollShare = 0.3f, kArmRollMax = 0.6f;
+	static constexpr float kShrugShare = 0.35f, kShrugMax = 0.45f;
 
 	// Shoulder to the solved elbow, twisted to match the forearm.
 	void PoseUpperArm( int side )
@@ -1229,6 +2018,10 @@ public:
 			x[k] = f.m[k][3] - S[k];
 			y[k] = implied.m[k][1];
 		}
+		const bool whole = m_puppet || ( m_shrugged[side] && Outside() );
+		const float reach = sqrtf( Dot3( x, x ) );
+		if ( whole )
+			PuppetArmRoll( side, x, y );
 		if ( !Orthonormal( x, y ) )
 			return;
 		Cross( x, y, z );
@@ -1239,6 +2032,18 @@ public:
 			u.m[k][1] = y[k];
 			u.m[k][2] = z[k];
 			u.m[k][3] = f.m[k][3] - x[k] * m_upperLen;
+		}
+		// A hand further out than the arm goes (yours may be longer): the arm gives,
+		// rather than come out of its shoulder.
+		if ( whole && reach > 1.0f && m_upperLen > 1.0f )
+		{
+			float s = reach / m_upperLen;
+			s = s < 0.85f ? 0.85f : s > 1.35f ? 1.35f : s;
+			for ( int k = 0; k < 3; ++k )
+			{
+				u.m[k][0] = x[k] * s;
+				u.m[k][3] = f.m[k][3] - x[k] * m_upperLen * s;
+			}
 		}
 		m_upperPosed[side] = true;
 	}
@@ -1271,6 +2076,21 @@ public:
 				for ( int k = 0; k < 3; ++k )
 					pts[q][k] = m_fallback[k];
 		}
+		// The head turns about its own joint, which the chest carries.
+		const bool drawHead = full && m_drawHead && m_headBone >= 0;
+		Matrix3x4 headM = {};
+		if ( drawHead )
+		{
+			Matrix3x4 look, face, turn;
+			BodyAngleMatrix( m_headAngles, Vector{ 0.0f, 0.0f, 0.0f }, look );
+			BodyAngleMatrix( QAngle{ 0.0f, 90.0f, 0.0f }, Vector{ 0.0f, 0.0f, 0.0f }, face );   // models face -y
+			BodyConcat( look, face, turn );   // not into an input
+			const Matrix3x4& h = m_boneToModel[m_headBone];
+			const float joint[3] = { h.m[0][3], h.m[1][3], h.m[2][3] };
+			float at[3];
+			Transform( m_torso, joint, at );
+			Place( turn, joint, at, headM );
+		}
 		for ( int i = 0; i < m_numBones; ++i )
 		{
 			const char s = SideOf( m_boneName[i] );
@@ -1286,31 +2106,58 @@ public:
 				if ( keep )
 					continue;
 			}
+			if ( m_puppet )
+			{
+				m_boneToWorld[i] = m_puppetWorld[i];
+				if ( m_softOf[i] >= 0 )
+					m_softPart[m_softOf[i]].Apply( m_boneToWorld[i].m, i != m_softBone[m_softOf[i]] );
+				continue;
+			}
 			// Full body: the torso, legs and collarbones from the bind pose.
 			// Walking legs: each leg bone is its parent's pose times Blade's own
 			// bind offset with the animation's local rotation (Source's way of
 			// putting a shared animation on a model). Parents come first.
 			if ( full && !armPart && !m_isHead[i] )
 			{
-				const int leg = m_legOn ? m_legOf[i] : -1;
-				const int p = m_parent[i];
-				if ( leg >= 0 && p >= 0 && p < i )
+				if ( si >= 0 && m_shrugged[si] && UnderShoulder( i, si ) )
+					m_boneToWorld[i] = m_puppetWorld[i];
+				else if ( m_legOf[i] >= 0 )
 				{
-					const Matrix3x4& parentModel = ( m_legOf[p] >= 0 ) ? m_legModel[p]
-																	   : m_boneToModel[p];
-					Matrix3x4 pInv, bindLocal, local;
-					BodyInvertRigid( m_boneToModel[p], pInv );
-					BodyConcat( pInv, m_boneToModel[i], bindLocal );
-					QuatToMatrix( m_legPose[leg], local );
-					for ( int r = 0; r < 3; ++r )
-						local.m[r][3] = bindLocal.m[r][3];
-					BodyConcat( parentModel, local, m_legModel[i] );
+					PoseLegModel( i );
 					BodyConcat( m_lower, m_legModel[i], m_boneToWorld[i] );
-					continue;
 				}
-				if ( m_legOf[i] >= 0 )
-					m_legModel[i] = m_boneToModel[i];
-				BodyConcat( SegmentOf( i ), m_boneToModel[i], m_boneToWorld[i] );
+				else
+				{
+					BodyConcat( SegmentOf( i ), m_boneToModel[i], m_boneToWorld[i] );
+					if ( m_softOf[i] >= 0 )
+						m_softPart[m_softOf[i]].Apply( m_boneToWorld[i].m, i != m_softBone[m_softOf[i]] );
+				}
+				// The legs and pelvis reach from the hip joint to the floor (SetFloor).
+				if ( m_seg[i] == 0 && m_legScale != 1.0f )
+				{
+					Matrix3x4& w = m_boneToWorld[i];
+					for ( int c = 0; c < 3; ++c )
+						w.m[2][c] *= m_legScale;
+					w.m[2][3] = m_hipZ + ( w.m[2][3] - m_hipZ ) * m_legScale;
+				}
+				// Crouched: the solved legs and the tipped pelvis take over.
+				if ( m_seg[i] == 0 && m_ikWeight > 0.0f )
+				{
+					Matrix3x4& w = m_boneToWorld[i];
+					Matrix3x4 k;
+					if ( m_legOf[i] >= 0 )
+						k = m_legIK[m_legOf[i]];
+					else
+						BodyConcat( m_pelvis, m_boneToModel[i], k );
+					for ( int r = 0; r < 3; ++r )
+						for ( int c = 0; c < 4; ++c )
+							w.m[r][c] += ( k.m[r][c] - w.m[r][c] ) * m_ikWeight;
+				}
+				continue;
+			}
+			if ( drawHead && m_isHead[i] )
+			{
+				BodyConcat( i == m_neckBone ? m_torso : headM, m_boneToModel[i], m_boneToWorld[i] );
 				continue;
 			}
 			const float* at = ( full && m_isHead[i] ) ? m_neckW : pts[si >= 0 ? si : 2];
@@ -1318,6 +2165,28 @@ public:
 			memset( &m, 0, sizeof( m ) );
 			m.m[0][3] = at[0]; m.m[1][3] = at[1]; m.m[2][3] = at[2];
 		}
+		// Last, the bones Blade does not have: they go where their parent went,
+		// folded away with it when it is hidden. Parents come first.
+		for ( int i = 0; i < m_numBones; ++i )
+		{
+			if ( !m_rides[i] )
+				continue;
+			const int p = m_parent[i];
+			Matrix3x4 pInv, bindLocal;
+			BodyInvertRigid( m_boneToModel[p], pInv );
+			BodyConcat( pInv, m_boneToModel[i], bindLocal );
+			BodyConcat( m_boneToWorld[p], bindLocal, m_boneToWorld[i] );
+		}
+		PoseGlutes();
+	}
+
+	// The shoulder blade of `side`, or on it.
+	bool UnderShoulder( int i, int side ) const
+	{
+		const int cl = m_upperArmBone[side] >= 0 ? m_parent[m_upperArmBone[side]] : -1;
+		while ( i > cl )
+			i = m_parent[i];
+		return cl >= 0 && i == cl;
 	}
 
 	static void QuatToMatrix( const LegAnimator::Quat& q, Matrix3x4& m )
@@ -1381,6 +2250,7 @@ public:
 	float ForearmLength() const { return m_foreLen; }
 
 	int NumBones() const { return m_numBones; }
+	int FlexCount() const { return m_numFlex; }
 
 	// Places the model and rebuilds its bones in world space.
 	void Place( const Vector& origin, const QAngle& angles )
@@ -1449,6 +2319,54 @@ private:
 		return name && strstr( name, part ) != nullptr;
 	}
 
+	// An animated character's elbow, swung round the line from shoulder to hand to where
+	// the wrist bends least, but not far from where an elbow hangs. The arm stays whole;
+	// moving the elbow off it, as the wrist cap below does, pulls it from the shoulder.
+	static void SwingElbow( const float dir[3], const float S[3], const float W[3], float a, float b, float cosA,
+							float sinA, const Matrix3x4& rigid, float perp[3] )
+	{
+		float across[3];
+		Cross( dir, perp, across );
+		const auto Cost = [&]( float t ) {
+			float c = 0.0f;
+			for ( int k = 0; k < 3; ++k )
+			{
+				const float p = perp[k] * cosf( t ) + across[k] * sinf( t );
+				c += ( W[k] - S[k] - a * ( cosA * dir[k] + sinA * p ) ) / b * rigid.m[k][0];
+			}
+			c = c > 1.0f ? 1.0f : c < -1.0f ? -1.0f : c;
+			const float bend = acosf( c );
+			const float over = bend > 0.45f ? bend - 0.45f : 0.0f;
+			return over * over + 0.22f * t * t;
+		};
+		float best = 0.0f, least = 1e9f;
+		for ( int i = -12; i <= 12; ++i )
+		{
+			const float t = i * 0.12f, v = Cost( t );
+			if ( v < least )
+			{
+				least = v;
+				best = t;
+			}
+		}
+		for ( float step = 0.06f; step > 0.002f; step *= 0.5f )
+		{
+			const float l = Cost( best - step ), r = Cost( best + step );
+			if ( l < least && l <= r )
+			{
+				least = l;
+				best -= step;
+			}
+			else if ( r < least )
+			{
+				least = r;
+				best += step;
+			}
+		}
+		for ( int k = 0; k < 3; ++k )
+			perp[k] = perp[k] * cosf( best ) + across[k] * sinf( best );
+	}
+
 	// The forearm from an elbow solved off the estimated shoulder. `forearm`
 	// comes in as the rigid placement (its twist is kept) and goes out solved.
 	bool SolveForearm( int side, const Matrix3x4& handWorld, Matrix3x4& forearm )
@@ -1463,10 +2381,12 @@ private:
 		const float br[3] = { sinf( yaw ), -cosf( yaw ), 0.0f };   // Source's right
 		const float sgn = ( side == 0 ) ? -1.0f : 1.0f;            // outward
 		float S[3], W[3], dir[3];
+		for ( int k = 0; k < 3; ++k )
+			W[k] = handWorld.m[k][3];
+		Shrug( side, W, 1.0f );
 		ShoulderPoint( side, S );
 		for ( int k = 0; k < 3; ++k )
 		{
-			W[k] = handWorld.m[k][3];
 			dir[k] = W[k] - S[k];
 		}
 		const float d = sqrtf( Dot3( dir, dir ) );
@@ -1488,7 +2408,8 @@ private:
 		// The elbow bends towards a pole: down, out, a little back.
 		float pole[3], perp[3];
 		for ( int k = 0; k < 3; ++k )
-			pole[k] = ( k == 2 ? -1.0f : 0.0f ) + br[k] * sgn * 0.6f - bf[k] * 0.3f;
+			pole[k] = Outside() ? -m_torso.m[k][2] - m_torso.m[k][0] * sgn * 0.6f + m_torso.m[k][1] * 0.3f   // as the chest is turned
+							   : ( k == 2 ? -1.0f : 0.0f ) + br[k] * sgn * 0.6f - bf[k] * 0.3f;
 		const float pd = Dot3( pole, dir );
 		for ( int k = 0; k < 3; ++k )
 			perp[k] = pole[k] - dir[k] * pd;
@@ -1497,7 +2418,11 @@ private:
 			return false;
 		float E[3];
 		for ( int k = 0; k < 3; ++k )
-			E[k] = S[k] + a * ( cosA * dir[k] + sinA * perp[k] / pl );
+			perp[k] /= pl;
+		if ( Outside() )
+			SwingElbow( dir, S, W, a, b, cosA, sinA, forearm, perp );
+		for ( int k = 0; k < 3; ++k )
+			E[k] = S[k] + a * ( cosA * dir[k] + sinA * perp[k] );
 
 		// The forearm: x from the elbow to the wrist, y the rigid placement's y
 		// with the new x taken out -- so it still twists with the hand.
@@ -1529,7 +2454,8 @@ private:
 				const float bend = acosf( c ) * 57.2957795f;
 				m_wristBend[side] = bend;
 				const int offSide = ( m_keepSide == 'R' ) ? 1 : 0;
-				const float lim = ( side == offSide || m_emptyGun ) ? m_arm.wristMaxOff : m_arm.wristMax;
+				// Seen from outside, an arm off its shoulder is worse than a bent wrist.
+				const float lim = Outside() ? 85.0f : ( side == offSide || m_emptyGun ) ? m_arm.wristMaxOff : m_arm.wristMax;
 				if ( lim < 179.0f && bend > lim )
 				{
 					float p[3];
@@ -1613,6 +2539,13 @@ private:
 		m_leftElbow = m_rightElbow = -1;
 		m_neckBone = -1;
 		m_spineBone = m_spine2Bone = -1;
+		m_softBone[0] = m_softBone[1] = -1;
+		m_gluteBone[0] = m_gluteBone[1] = m_thighBone[0] = m_thighBone[1] = -1;
+		m_glute[0].Reset();
+		m_glute[1].Reset();
+		m_gluteMax = 0.0f;
+		m_gluteDrawn = false;
+		m_softMax = 0.0f;
 		for ( int s = 0; s < 2; ++s )
 		{
 			m_handBone[s] = m_forearmBone[s] = m_upperArmBone[s] = -1;
@@ -1656,6 +2589,8 @@ private:
 			m_collapseRight[i] = NameHas( n, "R_UpperArm" );
 			if ( NameHas( n, "Neck1" ) )
 				m_neckBone = i;
+			if ( NameHas( n, "Head1" ) )
+				m_headBone = i;
 			// Body pieces: Spine2 and everything under it is the chest,
 			// Spine/Spine1 the waist, the rest (pelvis, legs) the lower body.
 			{
@@ -1680,7 +2615,61 @@ private:
 				if ( _stricmp( n, LegBoneName( k ) ) == 0 )
 					m_legOf[i] = k;
 			// The head never shows: the camera is inside it.
-			m_isHead[i] = NameHas( n, "Neck" ) || NameHas( n, "Head1" ) || NameHas( n, "forward" );
+			// "Neck1", not "Necklace" (Elexis's hangs on her chest). Hair, a ponytail
+			// and a moustache are bones too: what hangs on the head goes with it.
+			m_isHead[i] = NameHas( n, "Neck1" ) || NameHas( n, "Head1" ) || NameHas( n, "forward" ) ||
+						  ( m_parent[i] >= 0 && m_parent[i] < i && m_isHead[m_parent[i]] &&
+							!NameHas( m_boneName[m_parent[i]], "Neck1" ) );
+			// Sleeves, elbows, trouser cuffs and the ball of the foot (Elexis,
+			// Viktor): not posed by name, they ride on the limb they hang from.
+			// Blade has none.
+			const int par = m_parent[i];
+			const bool limb = IsHandPart( i ) || NameHas( n, "_UpperArm" ) || m_legOf[i] >= 0;
+			m_rides[i] = !limb && par >= 0 && par < i &&
+						 ( m_rides[par] || IsHandPart( par ) || NameHas( m_boneName[par], "_UpperArm" ) ||
+						   m_legOf[par] >= 0 );
+			if ( _stricmp( n, "sinvr_L_glute" ) == 0 )
+				m_gluteBone[0] = i;
+			if ( _stricmp( n, "sinvr_R_glute" ) == 0 )
+				m_gluteBone[1] = i;
+			if ( NameHas( n, "_L_Thigh" ) )
+				m_thighBone[0] = i;
+			if ( NameHas( n, "_R_Thigh" ) )
+				m_thighBone[1] = i;
+			// Soft parts (soft_body.h), with whatever hangs on them.
+			m_softOf[i] = ( par >= 0 && par < i ) ? m_softOf[par] : -1;
+			if ( m_softOf[i] < 0 && ( NameHas( n, "Breast" ) || NameHas( n, "Pectoral" ) ) )
+			{
+				const int side = NameHas( n, "_R_" ) ? 1 : 0;
+				if ( m_softBone[side] < 0 )
+				{
+					m_softBone[side] = i;
+					m_softOf[i] = side;
+				}
+			}
+		}
+		for ( int k = 0; k < 2; ++k )
+			if ( m_gluteBone[k] >= 0 && ( m_thighBone[k] < 0 || m_parent[m_gluteBone[k]] < 0 ) )
+				m_gluteBone[k] = -1;
+		// Each turns about its joint, with the mass at its child (Elexis). With no
+		// child the bone sits at the surface (Jessica): the joint is as deep behind
+		// it as Elexis's, 4.2 back and 1.7 up. Models face -y.
+		for ( int k = 0; k < 2; ++k )
+		{
+			if ( m_softBone[k] < 0 )
+				continue;
+			m_softPart[k].Reset();
+			const Matrix3x4& b = m_boneToModel[m_softBone[k]];
+			int child = -1;
+			for ( int i = m_softBone[k] + 1; i < m_numBones && child < 0; ++i )
+				if ( m_parent[i] == m_softBone[k] )
+					child = i;
+			for ( int r = 0; r < 3; ++r )
+			{
+				const float at = b.m[r][3];
+				m_softTip[k][r] = child >= 0 ? m_boneToModel[child].m[r][3] : at;
+				m_softPivot[k][r] = child >= 0 ? at : at + ( r == 1 ? 4.2f : ( r == 2 ? 1.7f : 0.0f ) );
+			}
 		}
 
 		// Each bone's counterpart on the other side, for mirrored grips:
@@ -1732,9 +2721,13 @@ private:
 	Matrix3x4 m_fix[kBodyMaxBones] = {};        // inverse(moved) * original
 	bool m_hasFix[kBodyMaxBones] = {};
 	int m_fixCount = 0;
+	bool m_bladeSkeleton = true;
 	int m_parent[kBodyMaxBones] = {};
 	bool m_keep[kBodyMaxBones] = {};
 	bool m_isHead[kBodyMaxBones] = {};
+	bool m_rides[kBodyMaxBones] = {};           // follows its parent (ClassifyBones)
+	bool m_haveRef[kBodyMaxBones] = {};         // rests as Blade's finger does
+	Matrix3x4 m_refLocal[kBodyMaxBones] = {};
 	// Walking legs (leg_anim.h): which leg bone each bone is, the animated
 	// local rotations, and the legs' model-space pose built from them.
 	int m_legOf[kBodyMaxBones] = {};
@@ -1745,7 +2738,34 @@ private:
 	LegAnimator::Quat m_legPose[kLegBoneCount];
 	Matrix3x4 m_legModel[kBodyMaxBones];
 	int m_neckBone = -1;
-	int m_show = kShowArms;
+	static constexpr float kLegScaleMin = 0.35f, kLegScaleMax = 1.15f;
+	float m_hipZ = 0.0f;           // the hip joint, world z (SetTorso)
+	float m_sole = 0.0f;           // the lower foot's sole, lower body's space, eased
+	bool m_soleValid = false;
+	float m_legScale = 1.0f;       // up and down only
+	// Crouching (Fold, SolveLegs).
+	static constexpr float kHipMin = 10.0f;                 // the hip joint off the floor
+	static constexpr float kFoldEasy = 0.55f, kFoldMax = 1.42f;   // radians
+	static constexpr float kPelvisTilt = 0.4f, kFeetBack = 0.3f;
+	Vector m_neckIn = { 0.0f, 0.0f, 0.0f };
+	float m_yaw = 0.0f, m_backDeg = 0.0f;
+	bool m_canFold = false;
+	Matrix3x4 m_pelvis = {}, m_legIK[kLegBoneCount] = {};
+	float m_ikWeight = 0.0f;       // 0 the scaled legs, 1 the solved ones
+	SoftPart m_softPart[2];        // left, right (UpdateSoft)
+	GlutePart m_glute[2];
+	int m_gluteBone[2] = { -1, -1 }, m_thighBone[2] = { -1, -1 };
+	bool m_gluteDrawn = false;
+	float m_gluteMax = 0.0f;
+	int m_softBone[2] = { -1, -1 };
+	int m_softOf[kBodyMaxBones];   // which part a bone turns with, -1 none (ClassifyBones)
+	float m_softPivot[2][3] = {}, m_softTip[2][3] = {};   // model space
+	float m_softYaw = 0.0f, m_softMax = 0.0f;
+	int m_show = kShowArms, m_showSet = kShowArms;
+	bool m_shrugged[2] = { false, false };   // this frame, from outside
+	bool m_third = false, m_drawHead = false;
+	QAngle m_headAngles = { 0.0f, 0.0f, 0.0f };
+	int m_headBone = -1;
 	bool m_torsoValid = false;
 	Matrix3x4 m_torso = {};
 	float m_neckW[3] = { 0.0f, 0.0f, 0.0f };
@@ -1755,6 +2775,9 @@ private:
 	bool m_handsOnly = false;
 	char m_keepSide = 0;
 	int m_handBone[2] = { -1, -1 };        // [0] left, [1] right
+	bool m_puppet = false, m_puppetLiftOk = false;   // SetPuppet
+	float m_puppetLift = 0.0f;
+	Matrix3x4 m_puppetWorld[kBodyMaxBones], m_puppetRaw[kBodyMaxBones];
 	int m_forearmBone[2] = { -1, -1 };
 	int m_fingerBase[2][5] = { { -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1 } };
 	unsigned int m_handPlacements = 0;
@@ -1792,7 +2815,7 @@ private:
 	unsigned short m_renderHandle = 0xFFFF;
 	int m_nullHandle = -1;
 	const void* m_model = nullptr;
-	int m_numBones = 0;
+	int m_numBones = 0, m_numFlex = 0;
 	Matrix3x4 m_boneToModel[kBodyMaxBones] = {};
 	Matrix3x4 m_boneToWorld[kBodyMaxBones] = {};
 	bool m_placed = false;
@@ -1884,6 +2907,9 @@ public:
 	bool GetShadowCastDistance( float*, int ) const override { return false; }
 	bool GetShadowCastDirection( Vector*, int ) const override { return false; }
 
+	// Where the engine takes its light from, when not where it is drawn.
+	void LightAt( const Vector& at ) { m_origin = at; }
+
 	// The magazine bone's world matrix; the model and its bone count.
 	void Place( const void* model, int numBones, int bone, const Matrix3x4& world )
 	{
@@ -1946,8 +2972,18 @@ private:
 	int m_count = 0;
 };
 
+// What the character looks at. The engine keeps one eye target for every model, set by
+// whoever was drawn last: without this the eyes follow some NPC's.
+struct BodyEyes
+{
+	bool valid = false;
+	Vector at = { 0, 0, 0 };      // world
+	unsigned faults = 0;
+};
+
 struct BodyProof
 {
+	BodyEyes eyes;
 	bool enabled = false;
 	bool failed = false;          // a fault or a failed check: off for the session
 	char failReason[160] = "";
@@ -1999,6 +3035,7 @@ struct BodyProof
 	const void* gunModel = nullptr;     // the gun model the name map was built for
 	bool gunMapped = false;            // its arm bones matched Blade's
 	bool gunOffHand = false;           // two-handed: the off hand from the gun too
+	float letGo = 0.0f;                // and how far it has left it (an animated character)
 	bool gunMirror = false;            // left-handed: Blade's LEFT hand, mirrored
 	const GripSection* grip = nullptr; // the tool's pose for this gun, if any
 	int gripFrameBone = -1;            // its frame_bone in the gun's bones
@@ -2142,9 +3179,32 @@ using ModelDrawFn = int( __fastcall* )( void* thisptr, void* edx, int flags, voi
 										const Matrix3x4* lightingOffset );
 inline ModelDrawFn g_originalModelDraw = nullptr;
 
+// The eye target and a plain face, for the draw that follows. VEngineModel012 slot 2 is
+// SetViewTarget( const Vector& ), slot 4 SetFlexWeights( count, weights ) (read out of
+// client.dll's own calls); the count is the model's, at 0x104.
+inline void BodyFaceGuarded( void* modelRender, BodyProof& b )
+{
+	if ( !b.eyes.valid || b.eyes.faults )
+		return;
+	__try
+	{
+		void** const vt = *reinterpret_cast<void***>( modelRender );
+		reinterpret_cast<void( __thiscall* )( void*, const Vector* )>( vt[2] )( modelRender, &b.eyes.at );
+		const int n = b.renderable.FlexCount();
+		static const float s_plain[kBodyMaxFlex] = {};
+		if ( n > 0 && n <= kBodyMaxFlex )
+			reinterpret_cast<void( __thiscall* )( void*, int, const float* )>( vt[4] )( modelRender, n, s_plain );
+	}
+	__except ( EXCEPTION_EXECUTE_HANDLER )
+	{
+		++b.eyes.faults;
+	}
+}
+
 inline int BodyDrawGuarded( void* thisptr, void* edx )
 {
 	BodyProof& b = Body();
+	BodyFaceGuarded( thisptr, b );
 	__try
 	{
 		return g_originalModelDraw( thisptr, edx, kStudioRender,
@@ -2772,15 +3832,119 @@ inline bool __fastcall Detour_VmSetupBones( void* thisptr, void* edx, Matrix3x4*
 	return ok;
 }
 
+// Someone else's model, with every bone moved by one matrix.
+class MovedRenderable : public BodyClientRenderable
+{
+public:
+	MovedRenderable( void* inner, const Matrix3x4& by, const Matrix3x4& at )
+		: m_in( static_cast<BodyClientRenderable*>( inner ) ), m_by( by ), m_origin( GrabOrigin( at ) ),
+		  m_angles( GrabAngles( at ) )
+	{
+	}
+	void* GetIClientUnknown() override { return m_in->GetIClientUnknown(); }
+	const Vector& GetRenderOrigin() override { return m_origin; }
+	const QAngle& GetRenderAngles() override { return m_angles; }
+	bool ShouldDraw() override { return m_in->ShouldDraw(); }
+	bool IsTransparent() override { return m_in->IsTransparent(); }
+	bool UsesFrameBufferTexture() override { return m_in->UsesFrameBufferTexture(); }
+	unsigned short GetShadowHandle() const override { return m_in->GetShadowHandle(); }
+	unsigned short& RenderHandle() override { return m_in->RenderHandle(); }
+	const void* GetModel() const override { return m_in->GetModel(); }
+	int DrawModel( int f ) override { return m_in->DrawModel( f ); }
+	int GetBody() override { return m_in->GetBody(); }
+	void ComputeFxBlend() override { m_in->ComputeFxBlend(); }
+	int GetFxBlend() override { return m_in->GetFxBlend(); }
+	void GetColorModulation( float* c ) override { m_in->GetColorModulation( c ); }
+	bool LODTest() override { return m_in->LODTest(); }
+	bool SetupBones( Matrix3x4* out, int maxBones, int mask, float time ) override
+	{
+		// Only as many as the model has are written; the rest is left alone.
+		static Matrix3x4 bones[kBodyMaxBones];
+		const int room = maxBones < kBodyMaxBones ? maxBones : kBodyMaxBones;
+		for ( int i = 0; i < room; ++i )
+			bones[i].m[0][0] = kUnset;
+		if ( !m_in->SetupBones( out ? bones : nullptr, room, mask, time ) )
+			return false;
+		for ( int i = 0; out && i < room; ++i )
+			if ( bones[i].m[0][0] != kUnset )
+				out[i] = GrabMul( m_by, bones[i] );
+		return true;
+	}
+	void SetupWeights() override { m_in->SetupWeights(); }
+	void DoAnimationEvents() override { m_in->DoAnimationEvents(); }
+	void* GetPVSNotifyInterface() override { return m_in->GetPVSNotifyInterface(); }
+	void GetRenderBounds( Vector& a, Vector& b ) override { m_in->GetRenderBounds( a, b ); }
+	void GetRenderBoundsWorldspace( Vector& a, Vector& b ) override { m_in->GetRenderBoundsWorldspace( a, b ); }
+	void GetShadowRenderBounds( Vector& a, Vector& b, int t ) override { m_in->GetShadowRenderBounds( a, b, t ); }
+	bool ShouldReceiveProjectedTextures( int f ) override { return m_in->ShouldReceiveProjectedTextures( f ); }
+	bool GetShadowCastDistance( float* d, int t ) const override { return m_in->GetShadowCastDistance( d, t ); }
+	bool GetShadowCastDirection( Vector* d, int t ) const override { return m_in->GetShadowCastDirection( d, t ); }
+
+private:
+	static constexpr float kUnset = -7.25e30f;
+	BodyClientRenderable* m_in;
+	Matrix3x4 m_by;
+	Vector m_origin;
+	QAngle m_angles;
+};
+
+// The off hand's pick-up (sdk/hand_grab.h): its target glows, and what it carries
+// is drawn at this frame's hand.
+inline int GrabModelDraw( void* thisptr, void* edx, int flags, void* renderable, unsigned short instance,
+						  int entIndex, const void* model, const Vector& origin, const QAngle& angles, int skin,
+						  int body, int hitboxSet, const Matrix3x4* modelToWorld, const Matrix3x4* lightingOffset )
+{
+	if ( renderable && Grab().Moves( entIndex ) )
+	{
+		const Matrix3x4 at = Grab().DrawnAt( origin, angles );
+		const Matrix3x4 by = GrabMul( at, GrabInverse( GrabMatrix( angles, origin ) ) );
+		MovedRenderable moved( renderable, by, at );
+		const Vector o = GrabOrigin( at );
+		const QAngle a = GrabAngles( at );
+		Matrix3x4 world;
+		if ( modelToWorld )
+			world = GrabMul( by, *modelToWorld );
+		return g_originalModelDraw( thisptr, edx, flags, static_cast<BodyClientRenderable*>( &moved ), instance,
+									entIndex, model, o, a, skin, body, hitboxSet, modelToWorld ? &world : nullptr,
+									lightingOffset );
+	}
+	const float glow = renderable ? Grab().GlowFor( entIndex ) : 0.0f;
+	if ( glow > 0.0f )
+	{
+		Vector lo = { -8, -8, -8 }, hi = { 8, 8, 8 };
+		static_cast<BodyClientRenderable*>( renderable )->GetRenderBounds( lo, hi );
+		const Matrix3x4 m = GrabMatrix( angles, origin );
+		float box[8][3];
+		for ( int i = 0; i < 8; ++i )
+		{
+			const Vector c = GrabRotate( m, Vector{ i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z } );
+			box[i][0] = origin.x + c.x;
+			box[i][1] = origin.y + c.y;
+			box[i][2] = origin.z + c.z;
+		}
+		const CViewSetup* vs = Stereo().ViewSetup();
+		const Vector e = vs ? vs->origin : Vector{ origin.x - 50.0f, origin.y, origin.z };
+		const float eye[3] = { e.x, e.y, e.z };
+		Glow().Aim( glow, entIndex, Grab().Latched( entIndex ), box, eye );
+	}
+	const int r = g_originalModelDraw( thisptr, edx, flags, renderable, instance, entIndex, model, origin, angles,
+									   skin, body, hitboxSet, modelToWorld, lightingOffset );
+	Glow().Done();
+	return r;
+}
+
 inline int __fastcall Detour_ModelDraw( void* thisptr, void* edx, int flags, void* renderable,
 										unsigned short instance, int entIndex, const void* model,
 										const Vector& origin, const QAngle& angles, int skin,
 										int body, int hitboxSet, const Matrix3x4* modelToWorld,
 										const Matrix3x4* lightingOffset )
 {
-	const int result = g_originalModelDraw( thisptr, edx, flags, renderable, instance, entIndex,
-											model, origin, angles, skin, body, hitboxSet,
-											modelToWorld, lightingOffset );
+	const int result =
+		entIndex > 0 && Stereo().InEyePass() && !Body().inOurDraw
+			? GrabModelDraw( thisptr, edx, flags, renderable, instance, entIndex, model, origin, angles, skin,
+							 body, hitboxSet, modelToWorld, lightingOffset )
+			: g_originalModelDraw( thisptr, edx, flags, renderable, instance, entIndex, model, origin, angles, skin,
+								   body, hitboxSet, modelToWorld, lightingOffset );
 
 	BodyProof& b = Body();
 	if ( !b.enabled || b.failed || b.inOurDraw || !b.renderable.Placed() ||
@@ -2905,6 +4069,7 @@ inline int __fastcall Detour_ModelDraw( void* thisptr, void* edx, int flags, voi
 					}
 					PoseReloadHands( b );
 					PoseGrenadeHand( b );
+					b.renderable.LetGo( b.gunMirror ? 1 : 0, b.letGo );
 				}
 				else
 				{

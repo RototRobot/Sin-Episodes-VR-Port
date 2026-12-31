@@ -1575,7 +1575,8 @@ void OpenVRBackend::UpdateInput()
 	// and alt fire itself, because the grip changes what the trigger means.
 	s.attack = s.weaponTrigger;
 	s.attack2 = s.weaponTrigger && s.weaponGrip;
-	s.jump = digitalHeldOnHand( m_actions.buttonA, W ) || digitalHeldOnHand( m_actions.buttonA, O );
+	// One jump button: under the thumb that is not walking, so it works on the run.
+	s.jump = digitalHeldOnHand( m_actions.buttonA, turnHand );
 	s.reload = digitalHeldOnHand( m_actions.buttonB, W );
 	s.weaponMenu = digitalHeldOnHand( m_actions.buttonB, O );
 	s.use = s.offHandGrip;

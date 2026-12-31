@@ -215,7 +215,16 @@ bool VRMenuUI::Frame( IDirect3DDevice9* device, const MenuInput& in, float dt, b
 		D3DVIEWPORT9 vp = { 0, 0, kSize, kSize, 0.0f, 1.0f };
 		device->SetViewport( &vp );
 		device->Clear( 0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB( 0, 0, 0, 0 ), 1.0f, 0 );
+		// With alpha writes left off by the engine the panel has no opacity, and is
+		// added to the scene like light (as MenuColumn, below).
+		DWORD oldMask = 0xF, oldSrgb = 0;
+		device->GetRenderState( D3DRS_COLORWRITEENABLE, &oldMask );
+		device->GetRenderState( D3DRS_SRGBWRITEENABLE, &oldSrgb );
+		device->SetRenderState( D3DRS_COLORWRITEENABLE, 0xF );
+		device->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE );
 		ImGui_ImplDX9_RenderDrawData( ImGui::GetDrawData() );
+		device->SetRenderState( D3DRS_COLORWRITEENABLE, oldMask );
+		device->SetRenderState( D3DRS_SRGBWRITEENABLE, oldSrgb );
 	}
 
 	if ( oldTarget )
@@ -303,7 +312,13 @@ void VRMenuUI::Item( const MenuItem& it )
 			const bool on = ( c == v );
 			if ( on )
 				ImGui::PushStyleColor( ImGuiCol_Button, ImGui::GetStyleColorVec4( ImGuiCol_ButtonActive ) );
-			if ( ImGui::Button( it.choices[c] ) && !on )
+			const bool pressed = ImGui::Button( it.choices[c] );
+			if ( const char* t = pressed && on && it.again ? it.again( c ) : nullptr )
+			{
+				strcpy_s( text, t );
+				saveNow = true;
+			}
+			if ( pressed && !on )
 			{
 				v = c;
 				if ( it.set )
@@ -368,12 +383,19 @@ void VRMenuUI::Build( bool opening )
 	if ( m_advanced )
 	{
 		ImGui::SameLine();
-		if ( ImGui::Checkbox( "Show advanced settings", m_advanced ) && m_save )
+		const bool on = *m_advanced;
+		if ( on )
+			ImGui::PushStyleColor( ImGuiCol_Button, ImGui::GetStyleColorVec4( ImGuiCol_ButtonActive ) );
+		if ( ImGui::Button( on ? "Advanced settings: on###adv" : "Advanced settings: off###adv" ) )
 		{
-			static const MenuItem kAdvanced = { "", nullptr, "Show advanced settings",
+			*m_advanced = !on;
+			static const MenuItem kAdvanced = { "", nullptr, "Advanced settings",
 												"vr_menu_advanced", kItemToggle };
-			m_save( kAdvanced, *m_advanced ? "1" : "0" );
+			if ( m_save )
+				m_save( kAdvanced, *m_advanced ? "1" : "0" );
 		}
+		if ( on )
+			ImGui::PopStyleColor();
 	}
 	const bool adv = m_advanced && *m_advanced;
 
@@ -403,6 +425,7 @@ void VRMenuUI::Build( bool opening )
 			ImGui::BeginChild( "##page", ImVec2( 0.0f, -helpHeight ), ImGuiChildFlags_NavFlattened );
 			ImGui::PushItemWidth( ImGui::GetContentRegionAvail().x * 0.5f );
 			const char* group = nullptr;
+			bool shown = true;
 			for ( int i = 0; i < m_count; ++i )
 			{
 				const MenuItem& it = m_items[i];
@@ -410,10 +433,21 @@ void VRMenuUI::Build( bool opening )
 					continue;
 				if ( it.group && ( !group || strcmp( group, it.group ) != 0 ) )
 				{
-					ImGui::SeparatorText( it.group );
+					// Fine tuning, and the gamepad's, stay folded until wanted.
+					bool fold = true;
+					for ( int k = 0; k < m_count && fold; ++k )
+						fold = m_items[k].advanced || strcmp( m_items[k].page, it.page ) != 0 ||
+							   !m_items[k].group || strcmp( m_items[k].group, it.group ) != 0;
+					fold = ( fold && strcmp( it.page, "Menu" ) != 0 ) || strcmp( it.group, "Gamepad" ) == 0;
+					shown = true;
+					if ( fold )
+						shown = ImGui::CollapsingHeader( it.group );
+					else
+						ImGui::SeparatorText( it.group );
 					group = it.group;
 				}
-				Item( it );
+				if ( shown )
+					Item( it );
 			}
 			ImGui::PopItemWidth();
 			ImGui::EndChild();

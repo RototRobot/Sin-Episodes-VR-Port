@@ -6,20 +6,204 @@ and `sinvr.cfg` key), and whether it has been tested in the headset.
 
 ---
 
-## Unreleased (since 2.0.0)
+## Unreleased (since 2.1.0)
 
-Nothing yet.
-
-### Ideas for 2.5.0 (noted 2026-12-23, none started)
-- Third person camera
+### Ideas for later (noted 2026-12-23)
 - Gaze (head-centre) depth of field
-- Alternate playable skins: Jessica, Viktor, Elexis
-- Gyro aim for gamepads
 - Ray tracing (seen in a Fallout: New Vegas mod)
 
 ### Version numbers
 `X.0.0` massive changes, `0.X.0` smaller features, `0.0.X` small changes and bug
 fixes.
+
+---
+
+## 2.1.0 (2026-12-31)
+
+RototRobot played this build and accepted it for release. Items still marked
+"not tested in the headset" were part of that play, but not reported on one by one.
+
+- **No crouching on ladders.** Crouch there (turn stick down, the button, or the real
+  thing) threw the player up the ladder: off the ground, the game draws the feet up to
+  the head. *Tested: good.*
+
+- **A pulled thing can be knocked off course.** Whatever it hits on the way to the hand
+  loosens the pull by how hard the hit was: brushing past something it still arrives,
+  meeting it squarely it goes where it was sent. Held up for too long, it drops. It can
+  still be caught if it comes by. Code: `src/sinvr/sdk/hand_grab.h` (`Knocked`).
+  *Tested: good.*
+
+- **Third person: a calmer climb.** Hands and feet went round ten times a second on a
+  ladder, to match the game's climbing speed; now 1.35 times at most. Climbing itself is
+  as fast as before. Menu: View → Third person → Ladder climb speed (advanced);
+  `third_person_climb_pace = 1.0`. *Tested: good.*
+
+- **Ladders you can get onto.** Walk into a ladder and you are on it, wherever the
+  gun points. The game only did that while aiming within 15 degrees of it and pushing
+  dead straight, which in VR (gun aims, stick follows the head) almost never happened.
+  On it, stick up is up and stick down is down, and a light push climbs slowly; at an
+  end you step off to the map's own place for it; jump pushes off, away from it.
+  Walking onto one from above climbs down until the stick is let go. Menu: Controls →
+  Buttons → Easy ladders; `ladder_help = 1`. Keyboard climbing is unchanged. Code:
+  `src/sinvr/sdk/ladder_assist.h`. *Checked offline in the game's own movement code on
+  all 42 ladders in the maps: on from the front 414 of 420 tries, was 77. Tested: good.*
+
+- **Third person: the character stays on the ladder.** It guessed at the ladder from
+  the walls around it, again and again, so it could jump sideways or hang through the
+  rungs. Where the rungs are is now read from the map file, once, and it hangs with
+  its hands and feet on them. *Tested: good.*
+
+- **Weapon wheel discs of golden syrup**: glossy, slowly shifting drops with a dark
+  amber rim, highlights and bubbles, brighter under the hand; grey for a gun you do
+  not have. Code: `src/sinvr/render/syrup.h`. *Tested: good.*
+
+- **The pick-up glow is a sweep.** Instead of lighting up evenly, a golden band runs
+  across the thing with a trail fading behind it, like a sonar; quicker and brighter
+  once the grip has it. `grab_glow` as before. *Tested: good.*
+
+- **Picking things up in the hand.** What the off hand would take glows.
+  Touching it, grip takes it. Further off (up to `grab_reach` = 160 units, 4 m),
+  grip and flick the wrist back, or pull the hand back, and it flies over in an arch.
+  Keep the grip to catch it, or let go and grip again as it arrives. It sits in the
+  palm and turns with the hand; letting go drops or throws it. The hand points along
+  its fingers, `grab_point_pitch` = 20 degrees down (Use does too), and may
+  point up to `grab_aim_help` = 10 degrees off. Only things the game lets you carry:
+  doors, buttons, keypads, vehicles and health stations are used as before, and win
+  when the hand points at them. Menu: Controls -> Picking up; `grab_in_hand`,
+  `grab_glow`, `grab_hold`, `grab_pull`, `grab_reach`, `grab_aim_help`, `grab_point_pitch`.
+  Before, the game kept a carried thing at least 60 units from the eyes, and dropped
+  it when it touched the player: the "minimum distance". Code:
+  `src/sinvr/sdk/hand_grab.h`, `src/sinvr/render/grab_glow.h`. *Tested: good.*
+
+- **Play as Jessica, Elexis or Viktor** (menu: Body → Play as; `body_character =
+  blade | jessica | elexis | viktor`). Hands, arms and full body, changed on the
+  spot. Jessica and Elexis walk with the game's female animations
+  (`female_shared`), Viktor and Blade with the male set. Blade's gun grips work
+  for everyone: the women's fingers start from his rest pose. Sleeves, trouser
+  cuffs and coat tails follow the limbs. The voices and story stay Blade's.
+  *Tested: switching works.*
+  - The launcher makes `jessica_vr`, `elexis_vr` and `viktor_vr` beside
+    `blade_vr`, from the player's own files.
+  - **For the release:** `uninstall_sinvr.bat` deletes only
+    `SE1\models\sinvr\blade_vr.*`; it must delete the other three as well.
+
+- **Full body: a proper neck, and a lean.** The body hangs further below your
+  eyes (`body_neck_length` = 9 units, was 5), from a pivot where a real head
+  turns, so nodding no longer lifts the chest into your face. Looking down leans
+  the torso back from the hips (`body_look_lean` = 12 degrees). The legs are
+  fitted between the hips and the floor, so the feet stay on it, in a crouch too.
+  Menu: Body → Neck length, Lean back when looking down. Replaces
+  `body_lean_back`, which is now ignored. From the Tomb Raider: Legend mod's
+  full-body guide. *Tested: looks good.*
+
+- **Soft body for Jessica and Elexis** (full body only). A slow spring on each
+  chest bone, set off by starting, stopping, turning, crouching and steps. It
+  moves further up and down than sideways, squashes and stretches with its volume
+  kept, and settles over about two seconds to exactly the old pose. Snap turns
+  and teleports do not set it off. Menu: Body → Soft body (see the amount, below). Jessica's
+  chest bones held only 14% of their mesh, too little to see, so the launcher
+  strengthens them in `jessica_vr`. Code: `src/sinvr/render/soft_body.h`.
+  *Tested: good.*
+
+- **PS4 controller, with gyro aiming.** Read directly, by cable or Bluetooth:
+  buttons, sticks, vibration and gyro, no Steam Input needed (with it on, the two
+  count as one pad). Turning the pad moves the gun off where you look;
+  `gamepad_gyro = off | aim | always` (aim = while the sights are up),
+  `gamepad_gyro_speed` = 1.5, `gamepad_gyro_range` = 60 degrees (25 felt like a
+  wall). `gamepad_gyro_move` = 0.6 swings the hand with the turn, like an arm; the
+  pad cannot tell where it is in the room, only how it is turned. A click of the
+  touchpad centres it. Turning your whole body with the pad is not counted twice,
+  and drift is measured whenever the pad is still. Menu: Controls → Gamepad.
+  Also fixed for every gamepad: the aim no longer drifts up to 12 degrees off while
+  a menu is open. Code: `src/sinvr/input/ds4_pad.h`. *Tested over Bluetooth: good, 0.6
+  stays the default. By cable is untested.*
+
+- **Crouching with the full body no longer sinks into the floor.** The body folds
+  as you go down -- hips back, chest forward -- and the legs are solved from the
+  hips to the planted feet, at any depth, by button or for real. Two causes: the
+  upright body's hips were at floor level in a crouch, and a physical crouch put
+  the floor 36 units too high (the dropped magazine used the same floor). Standing
+  is unchanged. Code: `Fold` and `SolveLegs` in `src/sinvr/render/body_model.h`.
+  *Tested: good.*
+
+- **Views: first person, third person, board** (menu: View -> Play in;
+  `third_person` = 0 | 1 | 2; Ctrl+Alt+F8 or d-pad down goes round). In third person
+  and board the character moves by full-body ANIMATION instead of copying the
+  player: idle, armed stance, walk in eight directions, run, a proper crouch,
+  take-off, hang and landing, ladders. It turns by itself (`third_person_free_turn`),
+  aims at what the hand or gaze points at, with aim help (`third_person_aim_help`),
+  and everything done by hand is on a button. The board multiplies head movement and
+  eye distance so the character is `board_size` = 15 cm tall (`board_distance`,
+  `board_height`, `board_walls`). The earlier behaviour, the character copying head
+  and hands, is `third_person_mirror` = 1. Code: `render/body_anim.h`,
+  `render/third_person.h`, PuppetFrame in `dllmain.cpp`. *Offline checks only; not
+  yet tested in the headset.*
+  - Most clips are read from the player's own game files. Six come from
+    `sinvr_anims.bin` (woman's walk, run, armed run, ladder; its two idles are no longer used), made from
+    the Meshy animation pack by `tools/animations/export_clips.py`.
+  - *Tested: mostly works.* A lowered pistol bent the support wrist 100 degrees and
+    broke the arm; it is now carried in one hand beside the leg, and the other hand
+    comes to it when it is raised or reloaded (`LetGo` in `body_model.h`). *Untested.*
+  - **For the release:** `sinvr_anims.bin` ships (checked by RototRobot: Meshy allows
+    non-commercial use, which this mod is); `make_release.py` copies it.
+    `uninstall_sinvr.bat` must delete it.
+  - Ladders: the character is on the rungs, centred on the ladder and facing it,
+    instead of about a metre to one side (the climb clip was recorded off its own
+    middle). The game's own move type says when you are on one. The free hand
+    climbs; the gun stays in the other. *Not tested in the headset.*
+  - Standing still is the game's plain arms-down stance for everyone. The women
+    run with the game's female upper body, and stoop less with a gun up; before,
+    men and women shared one run. *Not tested in the headset.*
+
+- **Third person and board: the headset is only the camera.** Walking or ducking in the
+  room moves the view and no longer the character (it dragged them off ladders). Going
+  back to first person puts your head over the player again. The mirror mode still
+  follows your body. *Not tested in the headset.*
+- **The character's own melee swing** in third person and board. The game's swing is made
+  for a gun with no body behind it, and pulled the arms out of their shoulders. Shoulders
+  no longer take the hand's twist, the shoulder blade follows a raised hand, and the
+  elbow swings to keep the arm whole. *Not tested in the headset.*
+- **Head and eyes follow the crosshair** in third person and board; when that is behind
+  the character they look at you. Before, the eyes used the last NPC's target. The face
+  is a neutral one. *Not tested in the headset.*
+- **A calmer gaze** in third person and board: the crosshair has to be behind the
+  character for 2 seconds before they look round at you. The eyes move first and the
+  head only when they cannot reach; they lag behind you, ignore small movements and
+  glance away now and then. *Not tested in the headset.*
+- **Easter egg:** choosing Elexis again in Body -> Play as, while playing as her, swaps
+  to her outfit from one of the game's scenes, and back (`body_character = elexis2`).
+  The launcher makes `elexis2_vr`; its hips have no room for the glute bones. **For the release:** the uninstaller must delete it.
+  *Not tested in the headset.*
+- **Draw distance** (Graphics > Rendering, `draw_distance`): props fade out at distances
+  the maps set, some as near as 600 units. Original, 1.5x (the default), 2x, 3x or
+  no limit. Tested in the headset.
+- **Use no longer moves the aim**: holding the off-hand grip turned the whole aim to the
+  head, taking the laser dot and any shot off the gun. *Not tested in the headset.*
+- **VR settings menu is solid at Opacity 1.** It was added to the scene like light, washed
+  out and see-through whatever `vr_menu_opacity` said. *Tested: good.*
+- **Weapon wheel in the board view:** the guns sit in their circles again.
+  *Tested: good.*
+- **VR settings menu** reorganised: 67 of 163 settings show at first, on seven tabs. The
+  "Advanced settings" button brings back the rest, with fine tuning in folded groups and
+  the Holsters and Menu tabs. Tested in the headset.
+- **Walking**: a light push of the move stick (or a gamepad's) walks, more speeds up and a
+  full push runs; before, any push ran. Half pushes on a diagonal now move you too.
+  Comfort > Moving > Light push walks, `controller_walk`. *Not tested in the headset.*
+- **Copy my movements** (third person): the arms now hold together as in the animated
+  view (shoulder blade, elbow, no wrung shoulder), and give a little when your reach is
+  longer than the character's. Crouching with the button there is 15 units higher, a
+  crouch rather than sitting on the floor; ducking for real is copied as before. *Not
+  tested in the headset.*
+- **Melee fixed** in third person and board: one press was counted as many swings, and
+  each started the blow over, so the hand only twitched. *Not tested in the headset.*
+- **One jump button** on the VR controllers: the lower button (A or X) on the hand that
+  turns. The other lower button now does nothing. *Not tested in the headset.*
+- **Soft body: glutes, and one amount** for Jessica and Elexis. Menu: Body -> Soft body
+  (`body_soft_amount` = off, low, medium, high, ultra; high is what the chest had). It
+  replaces the two sliders; `body_soft_angle` and `body_soft_squish` stay in the cfg as
+  what high means. *Not tested in the headset.*
+  - The launcher adds the two bones when it makes `jessica_vr` and `elexis_vr` (not in
+    `blade_reweight.py`); it rebuilds older ones by itself.
 
 ---
 

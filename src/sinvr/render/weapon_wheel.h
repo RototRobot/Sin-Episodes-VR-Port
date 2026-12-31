@@ -13,9 +13,10 @@
 //     and otherwise from the tool snapshot the mod already writes
 //     (sinvr_gamepose\<gun>.txt). The bind pose is no use here -- the idle
 //     animation is what lines the parts up.
-//   * the DISCS and the AMMO numbers are pre-transformed triangles drawn over
-//     each eye after the scene, like the comfort vignette. No font: the digits
-//     are seven-segment quads, which is all two numbers need.
+//   * the DISCS are drops of golden syrup, a shader on a quad (syrup.h), and the
+//     AMMO numbers pre-transformed triangles, both drawn over each eye after the
+//     scene, like the comfort vignette. No font: the digits are seven-segment
+//     quads, which is all two numbers need. Without the shader, plain discs.
 //
 // The overlay has no depth, so the discs are translucent and the guns show
 // through them.
@@ -37,6 +38,7 @@
 #include "d3d9_present_hook.h"
 #include "draw_probe.h"
 #include "body_model.h"
+#include "syrup.h"
 #include "../vr/vr_backend.h"
 #include "../sdk/netprops.h"
 #include "../sdk/client_entity_list.h"
@@ -213,6 +215,7 @@ public:
 			// Open at the hand, facing the head (level: the wheel does not tilt
 			// with a nod).
 			m_open = true;
+			m_openMs = GetTickCount();
 			m_centre = offWorld;
 			Vector f = { offWorld.x - headWorld.x, offWorld.y - headWorld.y, 0.0f };
 			float len = sqrtf( f.x * f.x + f.y * f.y );
@@ -294,13 +297,14 @@ public:
 		const CViewSetup* vs = Stereo().OwnsViewSetup() ? Stereo().ViewSetup() : nullptr;
 		if ( !vs )
 			return;
-		m_eyeOrigin = vs->origin;
+		m_eyeOrigin = Stereo().LifeEye( vs->origin );
 		BodyAngleMatrix( vs->angles, Vector{ 0.0f, 0.0f, 0.0f }, m_eyeAxes );
 		m_n = 0;
+		m_blobs = 0;
 		m_eye = eye;
 		m_ok = true;
 		// The centre: where "cancel" is.
-		Disc( m_centre, 1.4f, 0x40FFFFFF );
+		Plate( m_centre, 1.4f, 0x40FFFFFF, 9.0f, 0.0f, 1.0f, 0.5f );
 		for ( int i = 0; i < kItems; ++i )
 		{
 			const Vector c = SlotCentre( i );
@@ -309,7 +313,8 @@ public:
 						 : ( i == m_hover )   ? 0x90FFD040
 						 : it.active          ? 0x60FFFFFF
 											  : 0x55E0B020;
-			Disc( c, ( i == m_hover ) ? kDisc * 1.12f : kDisc, col );
+			Plate( c, ( i == m_hover ) ? kDisc * 1.12f : kDisc, col, i * 2.3f, i == m_hover ? 1.0f : 0.0f,
+				   it.owned ? 1.0f : 0.0f, it.active ? 1.0f : 0.0f );
 			if ( m_showAmmo && it.owned && it.clip >= 0 )
 			{
 				char text[16];
@@ -324,7 +329,7 @@ public:
 				Text( at, text, 1.0f, ( i == m_hover ) ? 0xFFFFE070 : 0xF0FFFFFF );
 			}
 		}
-		if ( !m_ok || m_n == 0 )
+		if ( !m_ok || ( m_n == 0 && m_blobs == 0 ) )
 			return;
 		Submit();
 	}
@@ -376,9 +381,9 @@ public:
 		length = len[i];
 	}
 
-private:
-
-	// The 3D guns, handed to the body's draw (BodyProof::wheelGun).
+	// The 3D guns, handed to the body's draw (BodyProof::wheelGun). The engine draws
+	// them, so in the board view they have to be placed in its scale: called again
+	// once this frame's is known.
 	void PlaceIcons()
 	{
 		BodyProof& b = Body();
@@ -391,9 +396,9 @@ private:
 				continue;
 			float ctr[3], len;
 			IconFit( i, ctr, len );
-			const float s = kIconLength / len * ( i == m_hover ? 1.12f : 1.0f );
+			const float s = kIconLength / len * ( i == m_hover ? 1.12f : 1.0f ) * Stereo().LifeScale();
 			// Barrel to the left, top up, the gun's left side toward the player.
-			const Vector at = SlotCentre( i );
+			const Vector at = Stereo().LifeToWorld( SlotCentre( i ) );
 			Matrix3x4 place = {};
 			const Vector ax[3] = { { -m_right.x, -m_right.y, -m_right.z },
 								   { -m_fwd.x, -m_fwd.y, -m_fwd.z },
@@ -411,9 +416,14 @@ private:
 								  place.m[r][2] * ctr[2] );
 			}
 			b.wheelGun[i].Place( model, p.numBones, place, p.rel, p.hidden, at );
+			// In the board view that is up by the player's giant head, often above
+			// the ceiling, where it is black: lit as the character is.
+			if ( Stereo().LifeScale() > 1.01f )
+				b.wheelGun[i].LightAt( b.renderable.Origin() );
 		}
 	}
 
+private:
 	// ---- the overlay --------------------------------------------------------------
 	struct Vertex
 	{
@@ -466,6 +476,42 @@ private:
 			Tri( c, OnPlane( c, cosf( a0 ) * r, sinf( a0 ) * r ),
 				 OnPlane( c, cosf( a1 ) * r, sinf( a1 ) * r ), col );
 		}
+	}
+
+	// One plate of the wheel. The drops round it reach a little past the disc.
+	void Plate( const Vector& c, float r, D3DCOLOR plain, float seed, float glow, float colour, float light )
+	{
+		Blob& b = m_blob[m_blobs < kMaxBlobs ? m_blobs : kMaxBlobs - 1];
+		const float e = SyrupShader::kEdge, s = r * 0.93f * e;
+		unsigned int bbW = 0, bbH = 0;
+		Stereo().BackbufferSize( bbW, bbH );
+		if ( !bbW || !bbH || m_blobs >= kMaxBlobs )
+			return;
+		static const float cx[4] = { -1, 1, -1, 1 }, cy[4] = { 1, 1, -1, -1 };
+		for ( int i = 0; i < 4; ++i )
+		{
+			Vertex v;
+			const Vector w = OnPlane( c, cx[i] * s, cy[i] * s );
+			if ( !Project( w, v ) )
+				return;
+			const float d = ( w.x - m_eyeOrigin.x ) * m_eyeAxes.m[0][0] + ( w.y - m_eyeOrigin.y ) * m_eyeAxes.m[1][0] +
+							( w.z - m_eyeOrigin.z ) * m_eyeAxes.m[2][0];
+			b.v[i] = { ( v.x / bbW * 2.0f - 1.0f ) * d, ( 1.0f - v.y / bbH * 2.0f ) * d, 0.0f, d, cx[i] * e, cy[i] * e };
+		}
+		const Vector to = { m_eyeOrigin.x - c.x, m_eyeOrigin.y - c.y, m_eyeOrigin.z - c.z };
+		const float l = sqrtf( to.x * to.x + to.y * to.y + to.z * to.z ) + 1e-4f;
+		b.look.view[0] = ( to.x * m_right.x + to.y * m_right.y + to.z * m_right.z ) / l;
+		b.look.view[1] = ( to.x * m_up.x + to.y * m_up.y + to.z * m_up.z ) / l;
+		b.look.view[2] = -( to.x * m_fwd.x + to.y * m_fwd.y + to.z * m_fwd.z ) / l;
+		b.look.time = (float)( ( GetTickCount() - m_openMs ) * 0.001 ) + 20.0f;
+		b.look.seed = seed;
+		b.look.glow = glow;
+		b.look.colour = colour;
+		b.look.light = light;
+		b.centre = c;
+		b.radius = r;
+		b.plain = plain;
+		++m_blobs;
 	}
 
 	void Bar( const Vector& o, float x0, float y0, float x1, float y1, float w, D3DCOLOR col )
@@ -574,12 +620,27 @@ private:
 			device->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE );
 			device->SetRenderState( D3DRS_FILLMODE, D3DFILL_SOLID );
 			device->SetRenderState( D3DRS_SHADEMODE, D3DSHADE_GOURAUD );
-			const UINT tris = (UINT)( m_n / 3 );
-			const HRESULT hr =
-				g_originalDrawPrimUP
-					? g_originalDrawPrimUP( device, D3DPT_TRIANGLELIST, tris, m_v, sizeof( Vertex ) )
-					: device->DrawPrimitiveUP( D3DPT_TRIANGLELIST, tris, m_v, sizeof( Vertex ) );
-			drew = SUCCEEDED( hr );
+			const auto Up = [&]( D3DPRIMITIVETYPE type, UINT n, const void* v, UINT size ) {
+				return SUCCEEDED( g_originalDrawPrimUP ? g_originalDrawPrimUP( device, type, n, v, size )
+													   : device->DrawPrimitiveUP( type, n, v, size ) );
+			};
+			if ( m_syrup.Begin( device ) )
+			{
+				for ( int i = 0; i < m_blobs; ++i )
+				{
+					SyrupShader::Set( device, m_blob[i].look );
+					drew = Up( D3DPT_TRIANGLESTRIP, 2, m_blob[i].v, sizeof( SyrupVertex ) );
+				}
+				device->SetVertexShader( nullptr );
+				device->SetPixelShader( nullptr );
+				device->SetFVF( D3DFVF_XYZRHW | D3DFVF_DIFFUSE );
+				device->SetRenderState( D3DRS_SRCBLEND, D3DBLEND_SRCALPHA );
+			}
+			else
+				for ( int i = 0; i < m_blobs; ++i )
+					Disc( m_blob[i].centre, m_blob[i].radius, m_blob[i].plain );
+			if ( m_n )
+				drew = Up( D3DPT_TRIANGLELIST, (UINT)( m_n / 3 ), m_v, sizeof( Vertex ) );
 		}
 		saved->Apply();
 		if ( savedTarget )
@@ -599,7 +660,19 @@ private:
 			++m_failed;
 	}
 
-	enum { kMaxVerts = 4096 };
+	enum { kMaxVerts = 4096, kMaxBlobs = 4 };
+	struct Blob
+	{
+		SyrupVertex v[4];
+		SyrupLook look;
+		Vector centre;
+		float radius;
+		D3DCOLOR plain;
+	};
+	Blob m_blob[kMaxBlobs];
+	int m_blobs = 0;
+	SyrupShader m_syrup;
+	DWORD m_openMs = 0;
 
 	bool m_enabled = true;
 	bool m_open = false;

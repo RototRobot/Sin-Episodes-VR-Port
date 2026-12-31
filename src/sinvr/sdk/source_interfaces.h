@@ -31,6 +31,12 @@ struct QAngle
 	float x, y, z;
 };
 
+// matrix3x4_t: rotation, and the origin in the last column.
+struct Matrix3x4
+{
+	float m[3][4];
+};
+
 // Passed through View_Render untouched; we never dereference it.
 struct vrect_t
 {

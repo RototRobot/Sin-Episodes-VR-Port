@@ -462,7 +462,7 @@ private:
 			// clip = projection x view, column vectors; D3D wants the transpose.
 			Vector f, r, u;
 			AnglesToBasis( vs->angles, f, r, u );
-			const Vector& o = vs->origin;
+			const Vector o = Stereo().LifeEye( vs->origin );
 			const float view[4][4] = {
 				{ r.x, r.y, r.z, -( r.x * o.x + r.y * o.y + r.z * o.z ) },
 				{ u.x, u.y, u.z, -( u.x * o.x + u.y * o.y + u.z * o.z ) },
@@ -850,10 +850,11 @@ private:
 		const CViewSetup* vs = Stereo().ViewSetup();
 		Vector f, r, u;
 		AnglesToBasis( vs->angles, f, r, u );
+		const Vector from = Stereo().LifeEye( vs->origin );
 		const auto P = [&]( float x, float y ) {
-			return Vector{ vs->origin.x + ( f.x + r.x * x + u.x * y ) * 10.0f,
-						   vs->origin.y + ( f.y + r.y * x + u.y * y ) * 10.0f,
-						   vs->origin.z + ( f.z + r.z * x + u.z * y ) * 10.0f };
+			return Vector{ from.x + ( f.x + r.x * x + u.x * y ) * 10.0f,
+						   from.y + ( f.y + r.y * x + u.y * y ) * 10.0f,
+						   from.z + ( f.z + r.z * x + u.z * y ) * 10.0f };
 		};
 		m_tris.clear();
 		Quad( m_tris, P( -6, 6 ), P( 6, 6 ), P( -6, -6 ), P( 6, -6 ),
@@ -884,7 +885,7 @@ private:
 	{
 		m_laser = false;
 		int hover = -1;
-		const ControllerPose& hand = m_settings.useOffHand ? vr.OffHand() : vr.WeaponHand();
+		const ControllerPose& hand = m_settings.useOffHand ? vr.RealOffHand() : vr.RealWeaponHand();
 		if ( hand.valid )
 		{
 			const Vector o = camera.WorldOffsetForRoomPos( hand.position );
@@ -951,7 +952,8 @@ private:
 			return;
 		const CViewSetup* vs = Stereo().ViewSetup();
 		const Vector d = { m_to.x - m_from.x, m_to.y - m_from.y, m_to.z - m_from.z };
-		const Vector e = { m_from.x - vs->origin.x, m_from.y - vs->origin.y, m_from.z - vs->origin.z };
+		const Vector eye = Stereo().LifeEye( vs->origin );
+		const Vector e = { m_from.x - eye.x, m_from.y - eye.y, m_from.z - eye.z };
 		Vector s = MenuCross( d, e );
 		p.Additive();
 		m_tris.clear();

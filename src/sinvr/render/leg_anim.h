@@ -88,13 +88,19 @@ public:
 
 	// Reads male_shared.mdl and .ani. False (and a logged reason) when they are
 	// missing or not what this expects -- the legs then keep the bind pose.
+	// female_shared.mdl (Jessica, Elexis) has the same 26 clips by the same names.
 	bool Load( const wchar_t* mdlPath )
 	{
+		const wchar_t* slash = wcsrchr( mdlPath, L'\\' );
+		_snprintf_s( m_from, sizeof( m_from ), _TRUNCATE, "%ls", slash ? slash + 1 : mdlPath );
+		for ( auto& set : m_clips )
+			for ( Clip& c : set )
+				c = Clip();
 		m_loaded = false;
 		m_fail[0] = 0;
 		std::vector<unsigned char> mdl, ani;
 		if ( !ReadFile( mdlPath, mdl ) )
-			return Fail( "male_shared.mdl not found" );
+			return Fail( "the walk animations were not found" );
 		wchar_t aniPath[MAX_PATH];
 		wcsncpy_s( aniPath, mdlPath, _TRUNCATE );
 		const size_t len = wcslen( aniPath );
@@ -102,7 +108,7 @@ public:
 			wcscpy_s( aniPath + len - 4, MAX_PATH - ( len - 4 ), L".ani" );
 		const bool haveAni = ReadFile( aniPath, ani );
 		if ( mdl.size() < 0x170 || memcmp( mdl.data(), "IDST", 4 ) != 0 || I32( mdl, 4 ) != 44 )
-			return Fail( "male_shared.mdl is not a studio v44 model" );
+			return Fail( "the walk animations are not a studio v44 model" );
 
 		// Bones: the leg bones by name, and every bone's base and scales.
 		const int nb = I32( mdl, 0x9C ), bi = I32( mdl, 0xA0 );
@@ -130,7 +136,7 @@ public:
 		for ( const BoneInfo& b : m_bones )
 			found += b.leg >= 0;
 		if ( found != kLegBoneCount )
-			return Fail( "leg bones missing from male_shared.mdl" );
+			return Fail( "leg bones missing from the walk animations" );
 
 		// Animation blocks in the .ani.
 		const int nblk = I32( mdl, 0x160 ), blki = I32( mdl, 0x164 );
@@ -157,16 +163,16 @@ public:
 			return Fail( why );
 		}
 		m_loaded = true;
-		Log( "legs: walk animations loaded from male_shared -- walk N %.0f u/s, run N %.0f u/s, "
-			 "crouch-walk N %.0f u/s, %d frames each on average",
+		Log( "legs: walk animations loaded from %s -- walk N %.0f u/s, run N %.0f u/s, "
+			 "crouch-walk N %.0f u/s, %d frames each on average", m_from,
 			 m_clips[0][0].speed, m_clips[1][0].speed, m_clips[2][0].speed,
 			 ( m_clips[0][0].frames + m_clips[1][0].frames + m_clips[2][0].frames ) / 3 );
 		return true;
 	}
 
 	// Once per frame. `velocity` is the body's world velocity (u/s),
-	// `bodyYawDeg` the way the body faces, `crouched` the player's crouch.
-	void Update( float dt, const float velocity[3], float bodyYawDeg, bool crouched )
+	// `bodyYawDeg` the way the body faces, `crouched` the player's crouch, 0..1.
+	void Update( float dt, const float velocity[3], float bodyYawDeg, float crouched )
 	{
 		if ( !m_loaded )
 			return;
@@ -191,7 +197,7 @@ public:
 							 ? 1.0f - expf( -dt / ( m_settings.blendSeconds * 0.5f ) )
 							 : 1.0f;
 		m_move += ( moving - m_move ) * bk;
-		m_crouch += ( ( crouched ? 1.0f : 0.0f ) - m_crouch ) * bk;
+		m_crouch += ( crouched - m_crouch ) * bk;
 		const float runT = Clamp01( ( m_speed - m_clips[0][0].speed ) /
 									( m_settings.runSpeed - m_clips[0][0].speed ) );
 		// No running backwards: the backward run kicks the feet out in front
@@ -250,6 +256,9 @@ public:
 
 	const Quat& Pose( int bone ) const { return m_pose[bone]; }
 	float Speed() const { return m_speed; }
+	float Moving() const { return m_move; }
+	// A walker's rise and fall, -1..1: twice a stride, fading with the walk.
+	float StepBob() const { return m_move * cosf( 12.5663706f * m_phase ); }
 
 	void LogState() const
 	{
@@ -268,6 +277,8 @@ public:
 	}
 
 private:
+	friend class StudioClips;     // body_anim.h: the same files, all of the body
+	friend class ModClips;
 	struct BoneInfo
 	{
 		int leg = -1;
@@ -559,13 +570,14 @@ private:
 	bool Fail( const char* why )
 	{
 		strncpy_s( m_fail, why, _TRUNCATE );
-		LogError( "legs: walking legs unavailable -- %s", why );
+		LogError( "legs: walking legs unavailable -- %s (%s)", why, m_from );
 		return false;
 	}
 
 	LegSettings m_settings;
 	bool m_loaded = false;
 	char m_fail[96] = "";
+	char m_from[64] = "";
 	std::vector<BoneInfo> m_bones;
 	Clip m_clips[3][8];               // walk, run, crouch-walk x N NE E SE S SW W NW
 	Clip m_idle[2];                   // standing, crouched (one frame each)

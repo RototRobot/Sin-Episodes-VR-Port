@@ -3891,7 +3891,7 @@ void StereoRenderer::ApplyEyeToViewSetup( CViewSetup& vs, const CViewSetup& base
 	Vector forward, right, up;
 	AngleVectors( headAngles, forward, right, up );
 
-	const float s = m_settings.eyeSeparationScale;
+	const float s = EyeSeparationScale();
 	const float dr = e.offsetRight * s;
 	const float du = e.offsetUp * s;
 	const float db = e.offsetBack * s;

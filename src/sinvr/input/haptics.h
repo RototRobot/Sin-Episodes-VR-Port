@@ -189,6 +189,16 @@ public:
 		++m_ticks;
 	}
 
+	// The off hand's pick-up: 1 = held on to, 2 = in the hand.
+	void OnGrab( IVRBackend& vr, int what )
+	{
+		if ( !m_settings.enabled || !m_settings.feedback || !what )
+			return;
+		const int off = vr.IsLeftHanded() ? kHandRight : kHandLeft;
+		Pulse( vr, off, what == 2 ? 0.05f : 0.02f, what == 2 ? 110.0f : 220.0f, what == 2 ? 0.7f : 0.3f );
+		++m_ticks;
+	}
+
 	void LogState( IVRBackend& vr ) const
 	{
 		if ( !m_settings.enabled )

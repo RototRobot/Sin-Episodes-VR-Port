@@ -839,6 +839,18 @@ public:
 		return m_haveLastPose;
 	}
 	bool HaveShootOrigin() const { return m_haveShootOrigin; }
+	// Where the shot leaves the gun, from the hand, for a hand held at `angles`.
+	Vector ShootOffset( const VRCamera& camera, const QAngle& hand ) const
+	{
+		QAngle a = camera.EffectiveWeaponAngles( hand, m_settings.anglePitch, m_settings.angleYaw,
+												 m_settings.angleRoll );
+		a.y = camera.RoomYawToWorld( a.y );
+		Vector f, r, u;
+		AnglesToBasis( a, f, r, u );
+		return Vector{ f.x * m_shootFwd + r.x * m_shootRight + u.x * m_shootUp,
+					   f.y * m_shootFwd + r.y * m_shootRight + u.y * m_shootUp,
+					   f.z * m_shootFwd + r.z * m_shootRight + u.z * m_shootUp };
+	}
 
 	// ---- WHERE THE GUN ACTUALLY IS, IN WORLD SPACE -------------------------
 	//

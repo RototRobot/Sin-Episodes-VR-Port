@@ -123,7 +123,7 @@ public:
 		// menu's pointer uses.
 		m_input = MenuInput();
 		m_laser = false;
-		const ControllerPose& hand = vr.WeaponHand();
+		const ControllerPose& hand = vr.RealWeaponHand();
 		if ( hand.valid )
 		{
 			const Vector ho = camera.WorldOffsetForRoomPos( hand.position );
@@ -199,7 +199,7 @@ public:
 		if ( !m_frameOk || !m_ui.Texture() )
 			return;
 
-		m_eyeOrigin = vs->origin;
+		m_eyeOrigin = Stereo().LifeEye( vs->origin );
 		Matrix3x4 axes;
 		BodyAngle( vs->angles, axes );
 		m_eyeAxes = axes;

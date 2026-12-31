@@ -196,7 +196,19 @@ public:
 
 	bool Bind( void* debugOverlayIface ) { return m_overlay.Bind( debugOverlayIface ); }
 	bool BindTrace( void* engineTraceIface ) { return m_trace.Bind( engineTraceIface ); }
-	bool Ready() const { return m_settings.enabled && m_overlay.Valid(); }
+	bool Ready() const { return ( m_settings.enabled || m_third ) && m_overlay.Valid(); }
+	bool Bound() const { return m_overlay.Valid(); }
+	bool TraceBound() const { return m_trace.Valid(); }
+
+	// Third person: seen from `viewer`, not from the gun, and with `have` it sits
+	// on `target`, what the player points at, whatever the gun's own line meets.
+	void SetThirdPerson( bool on, const Vector& viewer, bool have, const Vector& target )
+	{
+		m_third = on;
+		m_viewer = viewer;
+		m_haveTarget = have;
+		m_target = target;
+	}
 
 	// Drop every overlay the engine still holds, including last frame's. Called
 	// once at the top of each eye pass, BEFORE anything submits.
@@ -273,6 +285,18 @@ public:
 		// eye pass -- see Submit() -- because a single submission reaches only
 		// the first pass.
 		m_fwd = fwd;
+		if ( m_third )
+		{
+			if ( m_haveTarget )
+			{
+				m_point = m_target;
+				m_hitSomething = true;
+			}
+			const Vector d = { m_point.x - m_viewer.x, m_point.y - m_viewer.y, m_point.z - m_viewer.z };
+			dist = sqrtf( d.x * d.x + d.y * d.y + d.z * d.z );
+			dist = dist < 1.0f ? 1.0f : dist;
+			m_fwd = Vector{ d.x / dist, d.y / dist, d.z / dist };
+		}
 		m_drawn = true;
 		m_lastDistance = dist;
 		++m_frames;
@@ -539,6 +563,8 @@ private:
 	EngineTrace m_trace;
 
 	Vector m_point = { 0.0f, 0.0f, 0.0f };
+	bool m_third = false, m_haveTarget = false;
+	Vector m_viewer = { 0.0f, 0.0f, 0.0f }, m_target = { 0.0f, 0.0f, 0.0f };
 	bool m_drawn = false;
 	bool m_hitSomething = false;
 	float m_lastDistance = 0.0f;

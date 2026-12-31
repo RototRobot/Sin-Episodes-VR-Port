@@ -58,6 +58,7 @@
 #pragma once
 
 #include <math.h>
+#include "render/third_person.h"
 #include "sdk/source_interfaces.h"
 #include "sdk/engine_trace.h"
 #include "vr/vr_backend.h"
@@ -755,6 +756,8 @@ public:
 
 		// What the engine aims, shoots and walks along. Same body-yaw mapping,
 		// because the controller is in the same room space as the head.
+		if ( m_beforeAim )
+			m_beforeAim( vr );
 		QAngle out = m_viewAngles;
 		m_aimFromController = false;
 
@@ -1160,7 +1163,7 @@ public:
 			float pitch = m_viewAngles.x;
 			if ( m_swimPitchSource == kSwimPitchController )
 			{
-				const ControllerPose& offHand = vr.OffHand();
+				const ControllerPose& offHand = vr.RealOffHand();
 				if ( offHand.valid )
 					pitch = offHand.angles.x;
 			}
@@ -1339,6 +1342,17 @@ public:
 		out.y = dx * s + dy * c;
 		out.z = dz;
 		return out;
+	}
+
+	// And back: where in the room something this far from the view origin is.
+	Vector RoomPosForWorldOffset( const Vector& o ) const
+	{
+		if ( !m_havePositionReference || m_positionalScale < 0.01f )
+			return m_positionReference;
+		const float yawRad = ( m_bodyYaw + m_yawOffset ) * 0.01745329252f, c = cosf( yawRad ), s = sinf( yawRad );
+		return Vector{ m_positionReference.x + ( o.x * c + o.y * s ) / m_positionalScale,
+					   m_positionReference.y + ( -o.x * s + o.y * c ) / m_positionalScale,
+					   m_positionReference.z + o.z / m_positionalScale };
 	}
 
 	// Room yaw -> world yaw, for orienting a tracked device in the world.
@@ -1702,6 +1716,47 @@ public:
 	QAngle EffectiveWeaponAngles( const QAngle& controller, float tiltPitch,
 						  float tiltYaw, float tiltRoll ) const
 	{
+		return Turned( HeldWeaponAngles( controller, tiltPitch, tiltYaw, tiltRoll ),
+					   m_bodyYaw + m_yawOffset );
+	}
+
+	// ---- THIRD PERSON ----------------------------------------------------
+	//
+	// The gun turned, in the world, from where the hand points to what the player
+	// points AT from the seat (render/third_person.h). In EffectiveWeaponAngles,
+	// so the model, the aim and the shot turn together.
+	void SetWeaponTurn( bool on, const Turn3& t )
+	{
+		m_weaponTurnOn = on;
+		m_weaponTurn = t;
+	}
+	// The same turn on angles already in the world.
+	QAngle TurnWorldAngles( const QAngle& a ) const { return Turned( a, 0.0f ); }
+
+	// Which way the shot goes, in the world, with everything above applied.
+	Vector ShotForward( const QAngle& controller ) const
+	{
+		QAngle a = EffectiveWeaponAngles( controller, m_weaponAnglePitch, m_weaponAngleYaw, 0.0f );
+		a.y = RoomYawToWorld( a.y );
+		a.z = 0.0f;
+		Vector f, r, u;
+		AnglesToBasis( a, f, r, u );
+		if ( m_boreYaw != 0.0f )
+		{
+			f = RotateAboutAxis( f, u, m_boreYaw );
+			r = RotateAboutAxis( r, u, m_boreYaw );
+		}
+		return m_borePitch != 0.0f ? RotateAboutAxis( f, r, m_borePitch ) : f;
+	}
+
+	// Called inside Apply once this frame's head and hands are known, before the
+	// aim is worked out from them.
+	typedef void ( *BeforeAimFn )( IVRBackend& vr );
+	void SetBeforeAim( BeforeAimFn fn ) { m_beforeAim = fn; }
+
+	QAngle HeldWeaponAngles( const QAngle& controller, float tiltPitch,
+							 float tiltYaw, float tiltRoll ) const
+	{
 		const QAngle composed =
 			ComposeWeaponAngles( controller, tiltPitch, tiltYaw, tiltRoll );
 		if ( !m_twoHandedActive || m_twoHandedWeight <= 0.0f )
@@ -1785,6 +1840,22 @@ public:
 	float BodyYaw() const { return m_bodyYaw; }
 
 private:
+	QAngle Turned( const QAngle& a, float toWorldYaw ) const
+	{
+		if ( !m_weaponTurnOn )
+			return a;
+		QAngle w = a;
+		w.y += toWorldYaw;
+		Vector f, r, u;
+		AnglesToBasis( w, f, r, u );
+		QAngle out = BasisToAngles( m_weaponTurn * f, m_weaponTurn * u );
+		out.y = NormalizeAngle( out.y - toWorldYaw );
+		return out;
+	}
+	bool m_weaponTurnOn = false;
+	Turn3 m_weaponTurn;
+	BeforeAimFn m_beforeAim = nullptr;
+
 	static float Clamp( float v, float lo, float hi )
 	{
 		return v < lo ? lo : ( v > hi ? hi : v );

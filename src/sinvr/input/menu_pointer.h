@@ -199,7 +199,7 @@ public:
 		}
 
 		const HmdPose& hmd = vr.Hmd();
-		const ControllerPose& hand = m_settings.useOffHand ? vr.OffHand() : vr.WeaponHand();
+		const ControllerPose& hand = m_settings.useOffHand ? vr.RealOffHand() : vr.RealWeaponHand();
 		if ( !hand.valid )
 		{
 			// Do NOT recentre the cursor or fall back to the head. A controller

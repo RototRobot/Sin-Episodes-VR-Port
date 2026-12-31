@@ -1,6 +1,6 @@
 """Blade with bending fingers: a reweighted copy of blade.mdl for SiN VR.
 
-    python blade_reweight.py ["<game folder>"] [--report]
+    python blade_reweight.py ["<game folder>"] [--character jessica] [--report]
 
 Blade's glove was made for third person: every finger vertex follows exactly
 ONE bone (measured 2026-12-20 -- no finger joint blends at all), so a bent
@@ -24,7 +24,6 @@ the mod draws blade_vr.mdl when it exists (body_reweighted = 1).
 import argparse
 import math
 import os
-import shutil
 import struct
 import sys
 
@@ -33,6 +32,9 @@ from source_model import _find_ci  # noqa: E402
 
 DEFAULT_GAME = r"C:\Program Files (x86)\Steam\steamapps\common\SiN Episodes Emergence"
 VVD_VERTEX = 48
+CHARACTERS = {"blade": ("Blade", "blade"), "jessica": ("Jessica", "Jessica"),
+              "elexis": ("Elexis", "elexis"), "viktor": ("CrimeLord", "crimelord")}
+SOFT_GAIN = 5.5   # Jessica's chest bones carry 14% at most: too weak to show
 ZONES = {0: (-0.06, 0.22), 1: (-0.06, 0.08), 2: (-0.08, 0.08)}
 
 
@@ -86,18 +88,26 @@ def vtx_vertices(mdl, x):
                         sg = xmesh + sgoff + g * 25
                         nv, voff, _, _, nstrip, soff = struct.unpack_from("<6i", x, sg)
                         # The strips' bone palette; a vertex can only use bones in it.
-                        hw = {}
+                        # A strip changes slots of one table; the rest carry over.
+                        table, strips = {}, []
                         for s in range(nstrip):
                             st = sg + soff + s * 27
                             nbsc, bsco = struct.unpack_from("<ii", x, st + 19)
                             for q in range(nbsc):
                                 h, b = struct.unpack_from("<ii", x, st + bsco + q * 8)
-                                hw.setdefault(b, h)
-                        if nstrip != 1:
-                            hw = {}   # several strips: palettes differ, leave alone
+                                table[h] = b
+                            hw = {}
+                            for h in sorted(table):
+                                hw.setdefault(table[h], h)
+                            snv, svo = struct.unpack_from("<ii", x, st + 8)
+                            strips.append((svo, svo + snv, hw))
                         for vi in range(nv):
                             vo = sg + voff + vi * 9
                             orig = struct.unpack_from("<H", x, vo + 4)[0]
+                            hw = {}
+                            for a, b, pal in strips:
+                                if a <= vi < b:
+                                    hw = pal
                             out.append((vo, vertexindex // VVD_VERTEX + vertoffset + orig, hw))
     return out
 
@@ -160,18 +170,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("game", nargs="?", default=DEFAULT_GAME)
     ap.add_argument("--report", action="store_true", help="only say what would change")
+    ap.add_argument("--character", choices=sorted(CHARACTERS), default="blade")
     a = ap.parse_args()
-    src_dir = _find_ci(os.path.join(a.game, "SE1", "models", "characters", "Blade"))
+    folder, stem = CHARACTERS[a.character]
+    src_dir = _find_ci(os.path.join(a.game, "SE1", "models", "characters", folder))
     if not src_dir:
-        print("Blade's model folder not found under " + a.game)
+        print(folder + "'s model folder not found under " + a.game)
         return 1
-    src = os.path.join(src_dir, "blade")
+    src = os.path.join(src_dir, stem)
     mdl = bytearray(open(_find_ci(src + ".mdl"), "rb").read())
     vvd = bytearray(open(_find_ci(src + ".vvd"), "rb").read())
     names, parents, pos = read_bones(mdl)
     vstart = struct.unpack_from("<i", vvd, 56)[0]
     if struct.unpack_from("<i", vvd, 48)[0]:
-        print("blade.vvd has vertex fixups; not handled")
+        print(stem + ".vvd has vertex fixups; not handled")
         return 1
     nverts = struct.unpack_from("<i", vvd, 16)[0]
     verts = []
@@ -218,13 +230,30 @@ def main():
             x = vtx_files[ext]
             x[vo:vo + 4] = bytes([0, 1, 2, 2])
             struct.pack_into("<3b", x, vo + 6, hw[bw[0][0]], hw[bw[1][0]], 0)
+    # Jessica's chest: the same bones, a stronger share (the mod's soft body).
+    soft = 0
+    for vi in range(nverts):
+        o = vstart + vi * VVD_VERTEX
+        n = min(vvd[o + 15], 3)
+        if n < 2:
+            continue
+        w = struct.unpack_from("<3f", vvd, o)
+        b = struct.unpack_from("<3b", vvd, o + 12)
+        k = next((q for q in range(n) if "Pectoral" in names[b[q]]), -1)
+        if k < 0 or not 0.0 < w[k] < 0.5:
+            continue
+        nw = min(w[k] * SOFT_GAIN, 0.85)
+        for q in range(n):
+            struct.pack_into("<f", vvd, o + 4 * q, nw if q == k else w[q] * (1.0 - nw) / (1.0 - w[k]))
+        soft += 1
+    print("soft chest vertices strengthened: %d" % soft)
     # The copy's own name, so the engine caches it apart from the original.
-    name = b"sinvr/blade_vr.mdl"
+    name = ("sinvr/%s_vr.mdl" % a.character).encode()
     mdl[0x0C:0x0C + 64] = name + b"\0" * (64 - len(name))
 
     out_dir = os.path.join(a.game, "SE1", "models", "sinvr")
     os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, "blade_vr")
+    out = os.path.join(out_dir, a.character + "_vr")
     files = {".mdl": mdl, ".vvd": vvd}
     files.update({"." + ext + ".vtx": x for ext, x in vtx_files.items()})
     for suffix, data in files.items():
@@ -232,9 +261,6 @@ def main():
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, out + suffix)
-    phy = _find_ci(src + ".phy")
-    if phy:
-        shutil.copyfile(phy, out + ".phy")
     print("wrote " + out + ".mdl (+ .vvd, " + ", ".join(e + ".vtx" for e in vtx_files) + ")")
     return 0
 

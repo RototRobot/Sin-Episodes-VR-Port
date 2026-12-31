@@ -93,8 +93,8 @@ public:
 		m_handHint = false;
 		if ( m_settings.useHands )
 		{
-			const ControllerPose& a = vr.WeaponHand();
-			const ControllerPose& b = vr.OffHand();
+			const ControllerPose& a = vr.RealWeaponHand();
+			const ControllerPose& b = vr.RealOffHand();
 			if ( a.valid && b.valid )
 			{
 				const float mx = 0.5f * ( a.position.x + b.position.x ) - neck.x;

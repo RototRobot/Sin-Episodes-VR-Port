@@ -169,6 +169,27 @@ public:
 		return Sweep( start, end, halfExtents, skipEntity, hit, fraction, &startedSolid );
 	}
 
+	// Walls only: characters are passed through, and glass counts.
+	// The face of a ladder (CONTENTS_LADDER: an invisible brush round the rungs), or
+	// with `ladder` false of anything solid.
+	bool RayLadder( const Vector& start, const Vector& end, void* skipEntity, bool ladder, float& fraction,
+					Vector& normal )
+	{
+		Vector hit;
+		bool solid = false, have = false;
+		return Sweep( start, end, Vector{ 0.0f, 0.0f, 0.0f }, skipEntity, hit, fraction, &solid, &normal, &have,
+					  ladder ? 0x20000000u : 0x4003u ) &&
+			   have && !solid && fabsf( normal.z ) < 0.5f;
+	}
+
+	bool RayWorld( const Vector& start, const Vector& end, void* skipEntity, float& fraction,
+				   bool& startedSolid )
+	{
+		Vector hit;
+		return Sweep( start, end, Vector{ 0.0f, 0.0f, 0.0f }, skipEntity, hit, fraction, &startedSolid,
+					  nullptr, nullptr, 0x4003 );   // SOLID | WINDOW | MOVEABLE
+	}
+
 	// ---- AND THE SURFACE IT HIT ------------------------------------------
 	//
 	// `normal` is only written when the sweep hit something AND the value reads
@@ -178,6 +199,20 @@ public:
 	//
 	// cplane_t sits at +24, inside CBaseTrace, so the same argument that makes
 	// endpos and fraction safe covers it: nothing after it is being read.
+	// What the sweep stopped at: the entity (null when it cannot be told), and
+	// whether it is something to stand on.
+	bool SweepWhat( const Vector& start, const Vector& end, float radius, void* skipEntity, float& fraction,
+					bool& startedSolid, void*& entity, bool& floor )
+	{
+		Vector hit, normal = { 0.0f, 0.0f, 0.0f };
+		bool haveNormal = false;
+		entity = nullptr;
+		const bool any = Sweep( start, end, Vector{ radius, radius, radius }, skipEntity, hit, fraction,
+								&startedSolid, &normal, &haveNormal, kMaskSolid, &entity );
+		floor = any && haveNormal && normal.z > 0.7f;
+		return any;
+	}
+
 	bool HullNormal( const Vector& start, const Vector& end, const Vector& halfExtents,
 					 void* skipEntity, Vector& hit, float& fraction, bool& startedSolid,
 					 Vector& normal, bool& haveNormal )
@@ -190,7 +225,8 @@ private:
 	bool Sweep( const Vector& start, const Vector& end, const Vector& halfExtents,
 				void* skipEntity, Vector& hit, float& fraction,
 				bool* startedSolid = nullptr, Vector* normal = nullptr,
-				bool* haveNormal = nullptr )
+				bool* haveNormal = nullptr, unsigned int mask = kMaskSolid,
+				void** entity = nullptr )
 	{
 		if ( startedSolid )
 			*startedSolid = false;
@@ -227,7 +263,7 @@ private:
 
 		__try
 		{
-			fn( m_iface, ray, kMaskSolid, &filter, traceBuf );
+			fn( m_iface, ray, mask, &filter, traceBuf );
 		}
 		__except ( EXCEPTION_EXECUTE_HANDLER )
 		{
@@ -278,6 +314,9 @@ private:
 			}
 		}
 
+		if ( entity && fraction < 1.0f )
+			*entity = *reinterpret_cast<void* const*>( traceBuf + kEntityOffset );
+
 		++m_traces;
 		return fraction < 1.0f;
 	}
@@ -299,6 +338,7 @@ private:
 	// fraction safe covers these: nothing after them is being read.
 	enum { kAllSolidOffset = 54 };
 	enum { kStartSolidOffset = 55 };
+	enum { kEntityOffset = 76 };     // trace_t::m_pEnt, after surface, hitgroup and physicsbone
 
 	void* m_iface = nullptr;
 	unsigned int m_traces = 0;

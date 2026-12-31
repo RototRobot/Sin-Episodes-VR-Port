@@ -953,26 +953,27 @@ int wmain( int argc, wchar_t** argv )
 			}
 		}
 
-		// ---- Blade's hands ---------------------------------------------------
+		// ---- Blade's hands, and the other characters' --------------------------
+		for ( const bladevr::Character& who : bladevr::kCharacters )
 		{
 			int changed = 0;
 			std::string why;
-			switch ( bladevr::Make( gameDir, changed, why ) )
+			switch ( bladevr::Make( gameDir, who, changed, why ) )
 			{
 			case bladevr::Result::Made:
-				Say( "Blade's hands: made SE1\\models\\sinvr\\blade_vr from your game files "
-					 "(%d finger vertices)", changed );
+				Say( "%s's hands: made SE1\\models\\sinvr\\%s from your game files "
+					 "(%d finger vertices)", who.who, who.outName, changed );
 				break;
 			case bladevr::Result::UpToDate:
-				Say( "Blade's hands: ready" );
+				Say( "%s's hands: ready", who.who );
 				break;
 			case bladevr::Result::NoSource:
-				Say( "Blade's hands: SE1\\models\\characters\\Blade not found -- the VR hands "
-					 "need the \"loose\" branch" );
+				Say( "%s's hands: SE1\\models\\characters\\%S not found -- the VR hands "
+					 "need the \"loose\" branch", who.who, who.folder );
 				break;
 			case bladevr::Result::Failed:
-				Say( "Blade's hands: %s -- using the game's own model, whose fingers "
-					 "stretch when bent", why.c_str() );
+				Say( "%s's hands: %s -- using the game's own model, whose fingers "
+					 "stretch when bent", who.who, why.c_str() );
 				break;
 			}
 		}

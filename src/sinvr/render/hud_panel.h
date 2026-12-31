@@ -113,9 +113,9 @@ public:
 		const float s = leftHanded ? 1.0f : -1.0f;
 		m_normal = { rt.x * s, rt.y * s, rt.z * s };
 		const HudSettings& hs = m_settings;
-		m_centre = { hand.x + f.x * hs.forward + u.x * hs.up + m_normal.x * hs.out,
-					 hand.y + f.y * hs.forward + u.y * hs.up + m_normal.y * hs.out,
-					 hand.z + f.z * hs.forward + u.z * hs.up + m_normal.z * hs.out };
+		m_centre = { hand.x + f.x * hs.forward + u.x * hs.up + m_normal.x * ( hs.out + m_lift ),
+					 hand.y + f.y * hs.forward + u.y * hs.up + m_normal.y * ( hs.out + m_lift ),
+					 hand.z + f.z * hs.forward + u.z * hs.up + m_normal.z * ( hs.out + m_lift ) };
 		// Read along the forearm, its top towards the top of the gun. Seen from
 		// the palm side a left hand's gun points right and a right hand's left,
 		// so the text runs towards the fingers on a left hand and towards the
@@ -133,6 +133,9 @@ public:
 							m_centre.y + across.y * hw * sx[i] + up.y * hh * sy[i],
 							m_centre.z + across.z * hw * sx[i] + up.z * hh * sy[i] };
 	}
+
+	// A thicker cuff than Blade's (Viktor's coat) needs the panels further out.
+	void SetLift( float units ) { m_lift = units; }
 
 	// Once a frame: the off hand (world position and angles).
 	void UpdateWrist( bool valid, const Vector& hand, const QAngle& handAngles, bool leftHanded )
@@ -168,9 +171,9 @@ public:
 		if ( !leftHanded )
 			wu = { -wu.x, -wu.y, -wu.z };
 		const HudSettings& hs = m_settings;
-		m_wCentre = { hand.x + f.x * hs.wristForward + wu.x * hs.wristUp + m_wNormal.x * hs.wristOut,
-					  hand.y + f.y * hs.wristForward + wu.y * hs.wristUp + m_wNormal.y * hs.wristOut,
-					  hand.z + f.z * hs.wristForward + wu.z * hs.wristUp + m_wNormal.z * hs.wristOut };
+		m_wCentre = { hand.x + f.x * hs.wristForward + wu.x * hs.wristUp + m_wNormal.x * ( hs.wristOut + m_lift ),
+					  hand.y + f.y * hs.wristForward + wu.y * hs.wristUp + m_wNormal.y * ( hs.wristOut + m_lift ),
+					  hand.z + f.z * hs.wristForward + wu.z * hs.wristUp + m_wNormal.z * ( hs.wristOut + m_lift ) };
 		// A quarter turn clockwise from the ammo panel's layout (first test):
 		// the bars stand up along the forearm.
 		const Vector side = Cross( f, m_wNormal );
@@ -238,7 +241,7 @@ public:
 		const CViewSetup* vs = Stereo().OwnsViewSetup() ? Stereo().ViewSetup() : nullptr;
 		if ( !device || !vs )
 			return;
-		m_eyeOrigin = vs->origin;
+		m_eyeOrigin = Stereo().LifeEye( vs->origin );
 		Vector ef, er, eu;
 		AnglesToBasis( vs->angles, ef, er, eu );
 		m_ef = ef;
@@ -306,7 +309,7 @@ public:
 		const CViewSetup* vs = Stereo().OwnsViewSetup() ? Stereo().ViewSetup() : nullptr;
 		if ( !device || !vs )
 			return;
-		m_eyeOrigin = vs->origin;
+		m_eyeOrigin = Stereo().LifeEye( vs->origin );
 		AnglesToBasis( vs->angles, m_ef, m_er, m_eu );
 		m_eye = eye;
 		if ( eye == 0 )
@@ -359,7 +362,7 @@ public:
 		const CViewSetup* vs = Stereo().OwnsViewSetup() ? Stereo().ViewSetup() : nullptr;
 		if ( !device || !vs )
 			return;
-		m_eyeOrigin = vs->origin;
+		m_eyeOrigin = Stereo().LifeEye( vs->origin );
 		AnglesToBasis( vs->angles, m_ef, m_er, m_eu );
 		m_eye = eye;
 		if ( eye == 0 )
@@ -583,6 +586,7 @@ private:
 	bool m_valid = false;
 	bool m_frameOk = false;
 	bool m_beltGrenades = false;
+	float m_lift = 0.0f;
 	bool m_wristValid = false, m_wFrameOk = false;
 	float m_wAlpha = 0.0f;
 	Vector m_wNormal = { 0, 0, 0 }, m_wCentre = { 0, 0, 0 };

@@ -1430,7 +1430,8 @@ void OpenXRBackend::UpdateInput()
 	s.offHandGripPressed = m_phys[O].gripHeld && !was[O].gripHeld;
 	s.attack = s.weaponTrigger;
 	s.attack2 = s.weaponTrigger && s.weaponGrip;
-	s.jump = m_phys[W].a || m_phys[O].a;
+	// One jump button: under the thumb that is not walking, so it works on the run.
+	s.jump = m_phys[turnHand].a;
 	s.reload = m_phys[W].b;
 	s.weaponMenu = m_phys[O].b;
 	s.use = s.offHandGrip;

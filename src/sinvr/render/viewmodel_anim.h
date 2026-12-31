@@ -344,9 +344,15 @@ public:
 	// than put a box over a gun.
 	// On a gamepad nobody swings or reloads by hand, so the game's own melee and
 	// reload animations play whatever the settings say.
-	void SetPlayGestures( bool on ) { m_playGestures = on; }
+	// `ownBlow`: an animated character swings the gun itself, so the game's own melee,
+	// made for a gun with no body behind it, stays off.
+	void SetPlayGestures( bool on, bool ownBlow = false ) { m_playGestures = on; m_ownBlow = ownBlow; }
+	// Melee swings the game has started, shown or not.
+	unsigned Swings() const { return m_swings; }
 	// The gun is at rest: nothing is moving its parts.
 	bool AtRest() const { return m_gameCat == kAnimIdle; }
+	// It is being reloaded, drawn or swung.
+	bool Busy() const { return m_gameCat == kAnimReload || m_gameCat == kAnimDraw || m_gameCat == kAnimMelee; }
 
 	bool Unarmed() const
 	{
@@ -413,6 +419,14 @@ public:
 			++m_transitions;
 			if ( cat == kAnimFire )
 				m_justStartedFiring = true;
+			// Holding it off writes the idle over the game's own value, and the server
+			// sends the swing again: only the parity says it is another one.
+			if ( cat == kAnimMelee &&
+				 ( parity != m_swingParity || GetTickCount() - m_swingSeen > 1200 ) )
+			{
+				++m_swings;
+				m_swingParity = parity;
+			}
 			m_justStarted = true;
 			m_justStartedCat = cat;
 			m_justStartedName = name;
@@ -426,6 +440,8 @@ public:
 					 suppress ? "  -> SUPPRESSING" : "" );
 		}
 
+		if ( cat == kAnimMelee )
+			m_swingSeen = GetTickCount();
 		if ( !suppress || m_idleSeq < 0 || seq == m_idleSeq )
 			return;
 
@@ -468,11 +484,13 @@ private:
 	bool AnySuppression() const
 	{
 		return m_settings.suppressMelee || m_settings.suppressReload ||
-			   m_settings.suppressDraw || m_settings.suppressLower;
+			   m_settings.suppressDraw || m_settings.suppressLower || m_ownBlow;
 	}
 
 	bool ShouldSuppress( AnimCategory c ) const
 	{
+		if ( m_ownBlow && c == kAnimMelee )
+			return true;
 		if ( m_playGestures && ( c == kAnimMelee || c == kAnimReload ) )
 			return false;
 		switch ( c )
@@ -550,7 +568,10 @@ private:
 			 m_idleSeq >= 0 ? m_table->names[m_idleSeq] : "NOT FOUND -- cannot suppress" );
 	}
 
-	bool m_playGestures = false;
+	bool m_playGestures = false, m_ownBlow = false;
+	unsigned m_swings = 0;
+	int m_swingParity = -1;
+	DWORD m_swingSeen = 0;
 	ViewModelAnimSettings m_settings;
 	ModelInfo m_modelInfo;
 

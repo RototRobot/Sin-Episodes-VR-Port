@@ -122,6 +122,7 @@ struct VRInputState
 
 	bool prevWeapon = false;  // pressed
 	bool flashlight = false;  // pressed
+	bool view = false;        // pressed: first / third person
 	bool menu = false;        // pressed
 	bool recenter = false;    // pressed
 
@@ -336,6 +337,11 @@ public:
 
 	// Per-eye frustum and offset. Static for a given headset, so fetched once.
 	virtual const EyeParams& GetEyeParams( int eye ) const = 0;
+
+	// Where the player's hands really are. WeaponHand() and OffHand() are the
+	// CHARACTER's, which in animated third person are not the same thing.
+	virtual const ControllerPose& RealWeaponHand() const { return WeaponHand(); }
+	virtual const ControllerPose& RealOffHand() const { return OffHand(); }
 
 	// What the runtime thinks one eye should be rendered at.
 	//

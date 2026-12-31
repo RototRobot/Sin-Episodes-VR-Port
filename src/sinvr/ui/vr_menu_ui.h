@@ -37,10 +37,12 @@ struct MenuItem
 	const char* const* values;
 	int numChoices;
 	bool restart;          // saved now, used from the next launch
-	bool advanced;         // shown only with "show advanced settings"
+	bool advanced;         // shown only with "Advanced settings: on"
 	const char* tip;
 	float ( *get )();
 	void ( *set )( float );   // apply live; null for restart settings
+	// Choices: the one already chosen, pressed again. The text to save, or null.
+	const char* ( *again )( int ) = nullptr;
 };
 
 struct MenuInput

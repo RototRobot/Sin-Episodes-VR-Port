@@ -31,11 +31,11 @@ public:
 			"aim_convergence_trace", "aim_convergence_max",
 			"aim_bore_right", "aim_bore_up", "aim_bore_fwd", "aim_bore_adjust", "aim_bore_step",
 			"aim_bore_yaw", "aim_bore_pitch", "aim_bore_angle_step", "aim_origin_head",
-			"controller_input", "controller_move_deadzone", "controller_turn_deadzone",
+			"controller_input", "controller_walk", "controller_move_deadzone", "controller_turn_deadzone",
 			"controller_snap_turn", "controller_snap_degrees",
 			"turn_stick_crouch", "turn_stick_grenade", "turn_stick_threshold", "off_hand_grenade",
 			"menu_double_click", "menu_double_click_ms",
-			"use_trace", "use_from_hand", "use_aim_head", "use_aim_tail",
+			"use_trace", "use_from_hand", "grab_in_hand", "grab_pull", "grab_hold", "grab_reach", "grab_aim_help", "grab_point_pitch", "grab_glow", "ladder_help", "use_aim_head", "use_aim_tail",
 			"matsys_vtable_dump", "hud_material_trace",
 			"controller_smooth_turn_speed", "movement_direction", "left_handed",
 			"swap_thumbsticks",
@@ -61,7 +61,7 @@ public:
 			"view_bind_force_retries", "vr_pause_submit_on_standby", "vr_submit_guard",
 			"vr_submit_check_gpu", "vr_fault_freeze_exit",
 			"vr_runtime", "xr_runtime_json",
-			"input_device", "gamepad_crouch_toggle", "gamepad_zoom_toggle", "gamepad_aim_eye", "gamepad_animations", "gamepad_deadzone", "gamepad_rumble", "gamepad_gun_forward", "gamepad_gun_side", "gamepad_gun_down",
+			"input_device", "gamepad_crouch_toggle", "gamepad_zoom_toggle", "gamepad_aim_eye", "gamepad_animations", "gamepad_gyro", "gamepad_gyro_speed", "gamepad_gyro_range", "gamepad_gyro_move", "gamepad_deadzone", "gamepad_rumble", "gamepad_gun_forward", "gamepad_gun_side", "gamepad_gun_down",
 			"gamepad_a", "gamepad_b", "gamepad_x", "gamepad_y", "gamepad_lb", "gamepad_rb", "gamepad_lt", "gamepad_rt",
 			"gamepad_ls", "gamepad_rs", "gamepad_up", "gamepad_down", "gamepad_left", "gamepad_right", "gamepad_back", "gamepad_start",
 			"use_tap", "use_hold_ms", "hide_materials", "menu_hide_materials",
@@ -97,7 +97,7 @@ public:
 			"arcade_reload_hold_seconds",
 			"turn_stick_zoom", "grip_grenade_delay", "weapon_wheel",
 			"vr_menu_distance", "vr_menu_width", "vr_menu_pitch", "vr_menu_advanced",
-			"vr_menu_opacity", "holster_show_pistol", "body_show", "body_legs_walk", "body_legs_run_speed", "body_legs_rate_max", "body_lean_step", "body_lean_max", "body_lean_back", "body_yaw_tracking",
+			"vr_menu_opacity", "holster_show_pistol", "third_person", "third_person_climb_pace", "third_person_mirror", "third_person_free_turn", "third_person_aim_help", "board_size", "board_distance", "board_height", "board_walls", "third_person_distance", "third_person_height", "third_person_side", "third_person_walls", "body_character", "body_show", "body_legs_walk", "body_legs_run_speed", "body_legs_rate_max", "body_lean_step", "body_lean_max", "body_neck_length", "body_look_lean", "body_soft_amount", "body_soft_angle", "body_soft_squish", "body_yaw_tracking",
 			"body_twist_max", "body_turn_seconds", "body_turn_hands", "body_neck_back",
 			"body_neck_down", "recenter_on_headset_on", "recenter_on_first_level",
 			"hud_mode", "hud_ammo_forward", "hud_ammo_up", "hud_ammo_out", "hud_ammo_size",
@@ -106,7 +106,7 @@ public:
 			"hud_panel_routing", "hud_caption_down", "hud_caption_size", "hud_caption_distance",
 			"hud_caption_width", "hud_hint_above",
 			"image_adjust", "image_brightness", "image_contrast", "image_gamma",
-			"image_saturation", "image_sharpen", "image_fake_hdr", "red_dot", "red_dot_size",
+			"image_saturation", "image_sharpen", "image_fake_hdr", "draw_distance", "red_dot", "red_dot_size",
 			"red_dot_brightness", "scope", "scope_magnification", "scope_resolution", "scope_rate", "three_point_aim",
 			"three_point_shoulder_down", "three_point_shoulder_out", "three_point_reach",
 			"manual_grenades", "grenade_belt_up", "grenade_belt_forward", "grenade_belt_side",
@@ -1489,8 +1489,8 @@ private:
 			"#\n"
 			"# The game can be played with an Xbox-style gamepad instead of motion\n"
 			"# controllers. You aim by looking: the gun is held in front of you and\n"
-			"# points at what you look at. PlayStation and other pads work through\n"
-			"# Steam Input.\n"
+			"# points at what you look at. A PS4 controller works too, by cable or\n"
+			"# Bluetooth; other pads work through Steam Input.\n"
 			"#   auto     whichever you used last (motion controllers to begin with)\n"
 			"#   motion   never the gamepad\n"
 			"#   gamepad  always the gamepad, while one is connected\n"
@@ -1498,12 +1498,13 @@ private:
 			"\n"
 			"# What each button does in the game: jump, melee, reload, use, grenade,\n"
 			"# attack, attack2, crouch, zoom, inspect, pistol, rifle, shotgun, next,\n"
-			"# prev, radio, flashlight, select, menu or none. lb rb = shoulder\n"
+			"# prev, radio, flashlight, view, select, menu or none. lb rb = shoulder\n"
 			"# buttons, lt rt = triggers, ls rs = stick clicks.\n"
 			"#   zoom     brings the gun's sights up to your eye\n"
 			"#   inspect  holds the gun up to show the ammo display; reload then takes\n"
 			"#            the magazine out to look at, and puts it back\n"
 			"#   select   twice quickly: the VR settings. Held: recentre\n"
+			"#   view     first person or third person\n"
 			"# In menus: look at an entry or step with the stick or d-pad, A picks,\n"
 			"# B goes back.\n"
 			"gamepad_a = jump\n"
@@ -1517,7 +1518,7 @@ private:
 			"gamepad_ls = inspect\n"
 			"gamepad_rs = melee\n"
 			"gamepad_up = pistol\n"
-			"gamepad_down = none\n"
+			"gamepad_down = view\n"
 			"gamepad_left = rifle\n"
 			"gamepad_right = shotgun\n"
 			"gamepad_back = select\n"
@@ -1533,6 +1534,16 @@ private:
 			"\n"
 			"# 1 plays the game's own reload and melee animations on a gamepad.\n"
 			"gamepad_animations = 1\n"
+			"\n"
+			"# Gyro aiming, PS4 controller: turning the pad moves the gun off where you\n"
+			"# look. off, aim (while the sights are up) or always. Speed is how far the\n"
+			"# gun turns for each degree of the pad, range the furthest it goes from\n"
+			"# your look, in degrees. Move swings the hand along with it, like an arm:\n"
+			"# 0 (only turns) to 1. A click of the touchpad centres it.\n"
+			"gamepad_gyro = aim\n"
+			"gamepad_gyro_speed = 1.5\n"
+			"gamepad_gyro_range = 60\n"
+			"gamepad_gyro_move = 0.6\n"
 			"\n"
 			"# How far the sticks move before they count, 0 to 0.9.\n"
 			"gamepad_deadzone = 0.24\n"
@@ -1685,8 +1696,10 @@ private:
 			"# right grip cycles weapons, right stick click recentres.\n"
 			"controller_input = 1\n"
 			"\n"
-			"# Stick travel treated as centred. Source movement is binary here\n"
-			"# (+forward, not an axis), so a generous deadzone costs nothing.\n"
+			"# 1: a light push of the move stick walks, a full push runs. 0: always runs.\n"
+			"controller_walk = 1\n"
+			"\n"
+			"# Stick travel treated as centred.\n"
 			"controller_move_deadzone = 0.35\n"
 			"controller_turn_deadzone = 0.35\n"
 			"\n"
@@ -1777,6 +1790,31 @@ private:
 			"# follows it instead of the gun. If there is nothing usable there, Use\n"
 			"# looks along your gaze as before. 0 = gaze only.\n"
 			"use_from_hand = 1\n"
+			"\n"
+			"# Picking things up with the off hand. What it would take glows. Touching\n"
+			"# it, grip to take it; further off, grip and flick the wrist back (or pull\n"
+			"# the hand back) and it flies to you: keep the grip to catch it, or grip\n"
+			"# again as it arrives. It turns with the hand; let go to drop or throw.\n"
+			"# Doors, buttons and health stations are used as before.\n"
+			"# grab_in_hand = 0 is the game's own way: floating in front of you.\n"
+			"grab_in_hand = 1\n"
+			"# 0 = the grip alone brings things from afar, without the pull.\n"
+			"grab_pull = 1\n"
+			"# 0 = grip once to take, again to let go.\n"
+			"grab_hold = 1\n"
+			"# How far away something can be, in units (40 is a metre).\n"
+			"grab_reach = 160\n"
+			"# How far off the hand may point, in degrees.\n"
+			"grab_aim_help = 10\n"
+			"# Where the hand points, palm down: degrees below the line of its fingers.\n"
+			"grab_point_pitch = 20\n"
+			"# How bright the glow is, 0 (off) to 1.\n"
+			"grab_glow = 0.5\n"
+			"\n"
+			"# Walk into a ladder to take it, wherever the gun points; then the stick is\n"
+			"# up and down, and jump lets go. 0 = the game's own way: only while aiming\n"
+			"# within 15 degrees of it and pushing dead straight.\n"
+			"ladder_help = 1\n"
 			"\n"
 			"# Resolve Use along your GAZE instead of along the gun.\n"
 			"#\n"
@@ -2214,7 +2252,7 @@ private:
 			"#   off hand  grip: magazine at the hip / foregrip / use; grip double\n"
 			"#             click (hold the second): police radio; upper button\n"
 			"#             held: weapon wheel (point at a gun, let go to switch)\n"
-			"#   lower buttons (A/X) jump\n"
+			"#   turn stick's hand: lower button (A/X) jump; the other one is free\n"
 			"#   move stick click recentres (double: VR menu); turn stick down\n"
 			"#   crouches, click = flashlight (double: pause menu)\n"
 			"# Push UP on the turn stick to send the game's zoom (held). Off by\n"
@@ -2259,6 +2297,10 @@ private:
 			"image_saturation = 1\n"
 			"image_sharpen = 0\n"
 			"image_fake_hdr = 0\n"
+			"\n"
+			"# How far off props fade out, times the maps' own distances: 1 is the game as\n"
+			"# made, 2 is twice as far, 0 never fades them. Further can cost frame rate.\n"
+			"draw_distance = 1.5\n"
 			"\n"
 			"# ---- HUD ---------------------------------------------------------\n"
 			"#\n"
@@ -2376,12 +2418,16 @@ private:
 			"# The head pivots on a neck this far behind and below the eyes.\n"
 			"body_neck_back = 5\n"
 			"body_neck_down = 5\n"
+			"# Whose hands and body you have: blade, jessica, elexis or viktor. Only your\n"
+			"# own body changes; the story and the voices stay Blade's.\n"
+			"body_character = blade\n"
 			"# How much of Blade shows with body_proof = 2: hands, forearms, arms\n"
 			"# (up to the shoulders) or full (the whole body, without the head).\n"
 			"body_show = arms\n"
 			"# Full body: the legs walk, run and crouch-walk with the game's human\n"
 			"# animations, read from your install (SE1/models/characters/Humans/\n"
-			"# male_shared). body_legs_run_speed is the speed (u/s) of a full run.\n"
+			"# male_shared, or female_shared for Jessica and Elexis).\n"
+			"# body_legs_run_speed is the speed (u/s) of a full run.\n"
 			"body_legs_walk = 1\n"
 			"body_legs_run_speed = 160\n"
 			"# Fastest the walk cycle may play relative to its own pace. The game\n"
@@ -2390,11 +2436,56 @@ private:
 			"body_legs_rate_max = 1.3\n"
 			"# Full body leaning: the feet stay planted while your head moves less\n"
 			"# than body_lean_step (game units, ~2.5 cm each) and the body leans over\n"
-			"# them; further, the feet step after you. 0 = no planting. Looking\n"
-			"# down curls the chest back up to body_lean_back degrees.\n"
+			"# them; further, the feet step after you. 0 = no planting.\n"
 			"body_lean_step = 8\n"
 			"body_lean_max = 16\n"
-			"body_lean_back = 20\n"
+			"# Full body: how far below your eyes the body's neck joint hangs (game\n"
+			"# units; the legs are fitted to the floor), and how many degrees the\n"
+			"# chest leans back out of the way when you look straight down.\n"
+			"body_neck_length = 9\n"
+			"body_look_lean = 12\n"
+			"# Full body, Jessica and Elexis: how much the chest and glutes give as\n"
+			"# they move: off, low, medium, high or ultra. (body_soft_angle and\n"
+			"# body_soft_squish are what high means for the chest: degrees sideways,\n"
+			"# and how much it squashes and stretches.)\n"
+			"body_soft_amount = high\n"
+			"body_soft_angle = 8\n"
+			"body_soft_squish = 0.2\n"
+			"\n"
+			"# ---- THIRD PERSON ---------------------------------------------------\n"
+			"#\n"
+			"# 1 = you watch your character from behind, over the shoulder of the gun\n"
+			"# hand. It still does everything your head and hands do, and the gun aims\n"
+			"# at what you point at. Needs the VR body (body_proof = 2). Also in the VR\n"
+			"# settings, on Ctrl+Alt+F8 (hotkey_modifier) and on a gamepad's \"view\".\n"
+			"# Recentring puts the camera behind the way you face.\n"
+			"# 0 = first person, 1 = third person, 2 = board: the whole place small, seen\n"
+			"# from above like a board game.\n"
+			"third_person = 0\n"
+			"# 1 = in third person the character copies your head and hands, and you reload,\n"
+			"# holster and hold the gun by hand. 0 = it moves by animation; everything is on\n"
+			"# the buttons: hold the gun hand's grip for a grenade, off-hand trigger to hit.\n"
+			"third_person_mirror = 0\n"
+			"# 1 = it faces the way it walks until you shoot, zoom or squeeze a grip.\n"
+			"# 0 = it always faces what you point at.\n"
+			"third_person_free_turn = 1\n"
+			"# How near an enemy counts as pointing at them, 0 (off) .. 1.\n"
+			"third_person_aim_help = 0.5\n"
+			"# The board: the character's height in centimetres, how far away it stands and\n"
+			"# how far below your eyes, in metres. Low ceilings make it bigger.\n"
+			"board_size = 15\n"
+			"board_distance = 0.5\n"
+			"board_height = 0.35\n"
+			"# 1 = indoors it grows until your eyes are under the ceiling. 0 = always small.\n"
+			"board_walls = 1\n"
+			"# How fast the character's hands and feet go on a ladder. Only the look.\n"
+			"third_person_climb_pace = 1.0\n"
+			"# Metres behind, above the character's eyes, and to the side.\n"
+			"third_person_distance = 1.6\n"
+			"third_person_height = 0.15\n"
+			"third_person_side = 0.45\n"
+			"# 1 = the camera comes closer when a wall is behind it.\n"
+			"third_person_walls = 1\n"
 			"\n"
 			"# ---- MANUAL RELOADING ----------------------------------------------\n"
 			"#\n"

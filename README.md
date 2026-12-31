@@ -55,7 +55,7 @@ Left 4 Dead 2 and Portal 2 VR mods to use for heavy reference.
 ## Requirements
 
 - **SiN Episodes: Emergence** on Steam
-- A SteamVR-compatible headset, with two motion controllers or an Xbox-style gamepad
+- A SteamVR-compatible headset, with two motion controllers or an Xbox-style or PS4 gamepad
 - **SteamVR** installed and running
 - A GPU with Vulkan support (DXVK translates the game's Direct3D 9 to Vulkan)
 - Windows
@@ -92,6 +92,9 @@ startup, including per-eye field of view, IPD and render resolution.
 - **Blade's hands and arms** on your controllers, with finger tracking where the
   controller has it. Show hands only, up to the whole body with walking legs.
   `body_proof`, `body_show`
+- **Play as Jessica, Elexis or Viktor**, hands and body. `body_character`
+- **Pick things up by hand** — what the off hand would take glows; grip it, or
+  flick your wrist and it flies over to be caught. `grab_in_hand`
 - **Manual reloading** — drop the magazine, take one from your hip, seat it.
   Pull the magazine out to check it. `manual_reload`
 - **Grenades on your belt**, taken and thrown by hand. `manual_grenades`
@@ -123,6 +126,8 @@ startup, including per-eye field of view, IPD and render resolution.
 - **Comfort vignette**, optional — the edges of the view darken while the
   thumbstick moves or smoothly turns you, never for walking in your room.
   `comfort_vignette`, with `comfort_vignette_strength` for how far it closes in
+- **Ladders you walk onto** — the stick climbs, jump lets go. `ladder_help`
+- **Walk or run** by how far you push the stick. `controller_walk`
 - **Physical crouch** — duck by physically ducking
 - **Swimming** is directed by the headset rather than the weapon hand
 - **Left-handed mode** Swaps the gun hand and will auto mirrors every button pair
@@ -135,12 +140,15 @@ startup, including per-eye field of view, IPD and render resolution.
 
 ### Interface
 
+- **Third person and board views** — see [below](#three-views-first-person-third-person-board).
+  `third_person`
 - **VR settings menu** inside the headset: double-click the move stick
 - **Main menu in a room of its own**, with a matching pause menu. `menu_modern`
 - **Health and ammo on your wrists**, or the game's own HUD, or almost nothing.
   `hud_mode = immersive | vanilla | hardcore`
 - **Gamepad support** — aim by looking. `input_device`
 - **Image settings** — brightness, contrast, saturation, sharpening
+- **Draw distance** for props the maps fade out early. `draw_distance`
 - **Menus on a world panel** — the 2D menu is projected onto a quad standing in
   front of you at a real distance, with real per-eye depth
 - **Point-and-click menus** — a controller drives the cursor by tracing against
@@ -169,8 +177,8 @@ startup, including per-eye field of view, IPD and render resolution.
 
 ### 1. Build or obtain the files
 
-You need six files plus one folder, all of which `build.bat` produces in
-`build\` — plus `uninstall_sinvr.bat`, which ships in the release package:
+The release zip has all of these. Building it yourself, `build.bat` and
+`build_dxvk.bat` make the programs and `actions\`; the rest is noted below:
 
 | file | what it is |
 |---|---|
@@ -179,7 +187,11 @@ You need six files plus one folder, all of which `build.bat` produces in
 | `d3d9.dll` | the DXVK fork (see *Building* below) |
 | `openvr_api.dll` | OpenVR, 32-bit |
 | `openvr_api_dxvk.dll` | OpenVR for the DXVK side |
+| `openxr_loader.dll` | OpenXR, 32-bit |
 | `sinvr_launcher.exe` | the launcher (see below) |
+| `sinvr_grips.ini` | hand poses for each gun, from `assets\` |
+| `sinvr_anims.bin` | some third person animations, from `assets\animations\` |
+| `sinvr_hud\`, `sinvr_menu\` | wrist display and menu art, made by `tools\make_hud_textures.py` and `tools\make_menu_platform.py` |
 | `actions\` | the OpenVR action manifest and default controller bindings |
 | `uninstall_sinvr.bat` | removes all of the above again — see [Uninstalling](#uninstalling) |
 
@@ -191,7 +203,7 @@ Put all of the above **next to `SinEpisodes.exe`**, typically:
 C:\Program Files (x86)\Steam\steamapps\common\SiN Episodes Emergence\
 ```
 
-The `actions` folder goes there as a folder, not as loose files.
+The folders go there as folders, not as loose files.
 
 ### 3. Set the Steam launch options
 
@@ -258,9 +270,9 @@ everything.
 | Gun hand upper button (B) | Reload |
 | Gun hand grip, at a shoulder or hip | Draw that weapon |
 | Gun hand swung down | Melee |
-| Off hand grip | Take a magazine (hip), a grenade (belt) or the foregrip; use anywhere else |
+| Off hand grip | Take a magazine (hip), a grenade (belt), the foregrip or whatever glows; use anywhere else |
 | Off hand upper button (Y), held | Weapon wheel |
-| Lower buttons (A / X) | Jump |
+| Lower button (A / X), on the hand that turns | Jump |
 | Move stick | Move. Click: recentre. **Double-click: VR settings menu** |
 | Turn stick | Turn. Down: crouch. Double-click: pause menu |
 
@@ -275,10 +287,16 @@ everything.
 | Left stick click | Inspect the gun; then Y checks the magazine |
 | Right stick click | Melee |
 | D-pad up / left / right | Pistol / rifle / shotgun |
+| D-pad down | First person / third person / board |
 | Start | Pause menu |
 | Select | Twice: VR settings menu. Held: recentre |
 
 Every button can be changed (`gamepad_a` … `gamepad_start`).
+
+A PS4 controller works by cable or Bluetooth: cross, circle, square and triangle are
+A, B, X and Y, Share is Select and Options is Start. Its gyro moves the gun off where
+you look while you aim down the sights (`gamepad_gyro = off`, `aim` or `always`); click
+the touchpad to centre it.
 
 There is also a number of numpad tuning mode for more fine tweaking if needed but these are mostly technical — 
 if you want to adjust weapon positions or body zones by hand.
@@ -312,6 +330,7 @@ improvements: `arcade_reload` (it disables the reload button) and
 | `melee_gesture` | `1` | Swing the weapon hand down to bash |
 | `holster_zones` | `1` | Reach to your body and grip to draw a weapon |
 | `body_proof` | `2` | Blade's hands and arms. `0` = off, the gun floats |
+| `body_character` | `blade` | Whose body you have: `blade`, `jessica`, `elexis` or `viktor` |
 | `manual_reload` | `1` | Reload by hand. `0` = the button reloads |
 | `manual_grenades` | `1` | Grenades on your belt. `0` = hold the gun hand's grip |
 | `hud_mode` | `immersive` | `vanilla` or `hardcore` |
@@ -696,10 +715,42 @@ A scrollbar in the Load list can still flicker very slightly. Raise
 Blade's own hands and arms now follow your controllers. The launcher makes a copy
 of his model from your game files, with fingers that bend instead of stretching.
 
+### Three views: first person, third person, board
+
+VR settings, View -> Play in; or Ctrl+Alt+F8; or d-pad down on a gamepad.
+
+- **Third person** is over your character's shoulder.
+- **Board** shows the whole place small, like a board game, with your character
+  about 15 cm tall. Size, distance and height are in the same menu. Under a low
+  ceiling the board grows so your eyes stay in the room; turn "Fit under
+  ceilings" off to look in through the roof instead.
+
+In both, your character moves by animation and holds the gun for you. Point your
+hand (or, on a gamepad, look) at what you want to shoot. Gestures are off, so
+everything is on a button:
+
+| VR controller | Does |
+|---|---|
+| Gun hand trigger | Shoot |
+| Gun hand trigger with the grip held | Alternate fire |
+| Gun hand upper button | Reload |
+| Hold the gun hand's grip | Grenade |
+| Off-hand trigger | Hit |
+| Off-hand grip | Use |
+
+The character faces the way it walks, and turns to your target when you shoot,
+zoom or squeeze a grip. "Turn when walking" off makes it always face your target.
+"Aim help" sends shots to an enemy you point close to; 0 turns it off.
+
+"Copy my movements" (third person only) is the other way to play: the character
+does what your own head and hands do, manual reloading and holsters included.
+
+Cars and scenes where the game holds you still are shown in first person.
+
 ### The full body's feet do not follow the floor
 
-With `body_show = full`, the feet are placed at a fixed height, so on stairs and
-slopes they float or sink a little.
+With `body_show = full`, both feet stand at your own height above the ground, so on
+stairs and slopes one of them can float or sink a little.
 
 ### Vive wands have no jump button
 
@@ -743,7 +794,7 @@ rather than guessed.
 `uninstall_sinvr.bat` ships beside the mod files, so it lands next to
 `SinEpisodes.exe` when you copy them in. Run it from there. It:
 
-- deletes the mod's files and the `actions` folder
+- deletes the mod's files and folders, and the body models the launcher made
 - puts the game's own `hands.vmt` back — deleting ours *without* restoring it
   leaves the arms drawing as pink-and-black checkerboard
 - turns the vanilla crosshair back on (see below)

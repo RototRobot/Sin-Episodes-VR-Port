@@ -583,7 +583,43 @@ public:
 
 	// Used by the matrix hooks, which run on the render thread mid-pass.
 	const EyeParams& CurrentEyeParams() const;
-	float EyeSeparationScale() const { return m_settings.eyeSeparationScale; }
+	float EyeSeparationScale() const { return m_settings.eyeSeparationScale * m_giant; }
+	// The board view: the eyes are `scale` times further apart in the WORLD. What the
+	// mod draws near the player -- panels, the wheel, the menu -- stays life size,
+	// placed round `life`; `head` is where the head really is in the world. With
+	// scale 1 the two are one place.
+	void SetGiant( float scale, const Vector& head, const Vector& life )
+	{
+		m_giant = scale > 0.01f ? scale : 1.0f;
+		m_giantHead = head;
+		m_giantLife = life;
+		m_haveGiant = true;
+	}
+	void ClearGiant()
+	{
+		m_giant = 1.0f;
+		m_haveGiant = false;
+	}
+	// The eye those are drawn from.
+	Vector LifeEye( const Vector& eye ) const
+	{
+		if ( !m_haveGiant )
+			return eye;
+		return Vector{ m_giantLife.x + ( eye.x - m_giantHead.x ) / m_giant,
+					   m_giantLife.y + ( eye.y - m_giantHead.y ) / m_giant,
+					   m_giantLife.z + ( eye.z - m_giantHead.z ) / m_giant };
+	}
+	// The other way: where in the WORLD something life size must be, and how much
+	// bigger, for a thing the engine draws. 1 outside the board view.
+	float LifeScale() const { return m_haveGiant ? m_giant : 1.0f; }
+	Vector LifeToWorld( const Vector& p ) const
+	{
+		if ( !m_haveGiant )
+			return p;
+		return Vector{ m_giantHead.x + ( p.x - m_giantLife.x ) * m_giant,
+					   m_giantHead.y + ( p.y - m_giantLife.y ) * m_giant,
+					   m_giantHead.z + ( p.z - m_giantLife.z ) * m_giant };
+	}
 	bool UsePerEyeProjection() const { return m_settings.perEyeProjection; }
 
 	// Aspect of the surface actually being rendered into (the game's
@@ -889,6 +925,9 @@ private:
 	// The client's live view. Null until BindViewSetup succeeds; never written
 	// unless OwnsViewSetup().
 	Vector m_positionalOffset = { 0.0f, 0.0f, 0.0f };
+	float m_giant = 1.0f;
+	bool m_haveGiant = false;
+	Vector m_giantHead = { 0.0f, 0.0f, 0.0f }, m_giantLife = { 0.0f, 0.0f, 0.0f };
 	QAngle m_viewAngleOverride = { 0.0f, 0.0f, 0.0f };
 	// The last fov pair actually written into CViewSetup. Mutable because
 	// ApplyEyeToViewSetup is const and this is a record of what it did, not

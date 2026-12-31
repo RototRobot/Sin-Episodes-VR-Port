@@ -76,6 +76,7 @@
 #include "../hooks/vtable_hook.h"
 #include "../../common/log.h"
 #include "sps_probe.h"
+#include "grab_glow.h"
 
 namespace sinvr {
 
@@ -1268,7 +1269,10 @@ inline HRESULT __stdcall Detour_DrawPrimitive( IDirect3DDevice9* device, D3DPRIM
 	if ( g_spsTrace.Recording() )
 		g_spsTrace.OnDraw( device, kDrawPrim, (UINT)type, start, count, 0, Probe().BoundMaterial() );
 	DepthGuard guard( device );
-	return g_originalDrawPrim( device, type, start, count );
+	const HRESULT hr = g_originalDrawPrim( device, type, start, count );
+	if ( Glow().level > 0.0f )
+		Glow().Again( device, [&] { g_originalDrawPrim( device, type, start, count ); } );
+	return hr;
 }
 
 inline HRESULT __stdcall Detour_DrawIndexedPrimitive( IDirect3DDevice9* device, D3DPRIMITIVETYPE type,
@@ -1282,8 +1286,12 @@ inline HRESULT __stdcall Detour_DrawIndexedPrimitive( IDirect3DDevice9* device, 
 		g_spsTrace.OnDraw( device, kDrawIndexed, (UINT)type, (UINT)baseVertex, startIndex, primCount,
 						   Probe().BoundMaterial() );
 	DepthGuard guard( device );
-	return g_originalDrawIndexed( device, type, baseVertex, minIndex, numVertices,
-								  startIndex, primCount );
+	const HRESULT hr = g_originalDrawIndexed( device, type, baseVertex, minIndex, numVertices,
+											  startIndex, primCount );
+	if ( Glow().level > 0.0f )
+		Glow().Again( device, [&] { g_originalDrawIndexed( device, type, baseVertex, minIndex, numVertices,
+														   startIndex, primCount ); } );
+	return hr;
 }
 
 inline HRESULT __stdcall Detour_DrawPrimitiveUP( IDirect3DDevice9* device, D3DPRIMITIVETYPE type,

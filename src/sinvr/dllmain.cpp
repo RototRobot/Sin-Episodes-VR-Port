@@ -13,6 +13,7 @@
 //
 // Everything lands in sinvr.log next to SinEpisodes.exe.
 
+#include <memory>
 #include <windows.h>
 #include "../common/log.h"
 #include "../common/config.h"
@@ -27,6 +28,7 @@
 #include "input/arcade_reload.h"
 #include "input/manual_reload.h"
 #include "input/menu_pointer.h"
+#include "render/draw_distance.h"
 #include "render/menu_panel.h"
 #include "render/menu_cursor.h"
 #include "render/look_arrow.h"
@@ -39,6 +41,7 @@
 #include "sdk/engine_trace.h"
 #include "sdk/interface_list.h"
 #include "sdk/game_movement.h"
+#include "sdk/ladder_assist.h"
 #include "render/viewmodel.h"
 #include "render/laser_dot.h"
 #include "render/aim_debug.h"
@@ -52,6 +55,7 @@
 #include "render/comfort_vignette.h"
 #include "render/frame_timing.h"
 #include "render/body_model.h"
+#include "render/gaze.h"
 #include "render/weapon_wheel.h"
 #include "input/body_yaw.h"
 #include "render/image_adjust.h"
@@ -142,7 +146,17 @@ TwoHanded g_twoHanded;
 LegAnimator g_legs;
 float g_leanStep = 8.0f;       // body_lean_step: room units the head may lean before the feet step
 float g_leanMax = 16.0f;       // body_lean_max: furthest lean before the feet are dragged
-float g_leanBackDeg = 20.0f;   // body_lean_back: degrees the chest curls back looking straight down
+float g_lookLeanDeg = 12.0f;   // body_look_lean: degrees the torso leans back looking straight down
+int g_softAmount = kSoftHigh;  // body_soft_amount
+float g_softDeg = 8.0f;        // body_soft_angle: Jessica's and Elexis's soft parts, degrees sideways; 0 off
+float g_softSquish = 0.2f;     // body_soft_squish: how much they squash and stretch
+float g_neckLength = 9.0f;     // body_neck_length: the body's neck joint below the eyes, level head
+// Where the PLAYER's head turns on their neck, from the eyes, in the head's own
+// frame: 8 cm back and 10 cm down (the Tomb Raider: Legend mod's, tuned there).
+// The body hangs under this, so a nod does not move it. body_neck_back / _down
+// (5 and 5, about 13 cm) are further than a real head's and lifted the body 5 cm
+// towards the face when looking down; the holsters, tuned on them, keep them.
+constexpr float kNeckPivotBack = 3.15f, kNeckPivotDown = 3.94f;
 // m_vecViewOffset's offset, found by name. -1 until resolved; the crouch
 // compensation degrades to 0 without it rather than guessing Source's 64/28.
 int g_viewOffsetOffset = -1;
@@ -224,6 +238,32 @@ static void BodyRoom( const HmdPose& h, Vector& origin, float& yaw )
 	const BodyFrameState& f = BodyFrameNow();
 	origin = f.valid ? f.origin : h.position;
 	yaw = f.valid ? f.yaw : h.angles.y;
+}
+// Third person (render/third_person.h).
+ThirdPersonView g_third;
+bool g_thirdInGame = false, g_thirdGameplay = false;   // this frame's, for ThirdPersonFrame
+static void ThirdPersonFrame( IVRBackend& vr );
+static float FollowCrouchLift( float viewZ );
+static void ToggleThirdPerson();
+static void SetThirdPerson( int mode );
+static void PosePuppet( const CViewSetup& vs );
+BodyAnimator g_bodyAnim;          // the character, when it moves by animation
+int g_playerFlags = 1;            // m_fFlags as last read; 1 = on the ground
+// The hands do nothing by themselves -- a pad's are made up, and an animated
+// character's are its own -- so every action is on a button.
+static bool ButtonsOnly() { return Pad().Active() || g_third.Animated(); }
+// From the game's own eye to the player's: the head's movement, and the seat.
+static Vector ViewOffset()
+{
+	const Vector& p = g_camera.PositionalOffset();
+	const Vector& s = g_third.Offset();
+	const float k = g_third.Scale();
+	return Vector{ p.x * k + s.x, p.y * k + s.y, p.z * k + s.z };
+}
+static Vector AtSeat( const Vector& v )
+{
+	const Vector& s = g_third.Offset();
+	return Vector{ v.x + s.x, v.y + s.y, v.z + s.z };
 }
 // The VR settings menu (ui/vr_settings_menu.h): move-stick double click.
 VRSettingsMenu g_vrMenu;
@@ -642,6 +682,7 @@ inline const char* HotKeyModName( int mods )
 HotKey g_keyRecenter( VK_F9, kModCtrl | kModAlt );
 HotKey g_keyToggle( VK_F10, kModCtrl | kModAlt );
 HotKey g_keyRoll( VK_F11, kModCtrl | kModAlt );
+HotKey g_keyView( VK_F8, kModCtrl | kModAlt );
 
 // Numpad live eye alignment, opt-in via sinvr.cfg.
 //   7 / 9  select left / right eye
@@ -1350,6 +1391,8 @@ void HandleHotKeys()
 
 	if ( g_keyRecenter.Pressed() )
 		g_camera.Recenter();
+	if ( g_keyView.Pressed() )
+		ToggleThirdPerson();
 
 	if ( g_keyRoll.Pressed() )
 	{
@@ -1820,6 +1863,37 @@ void TraceViewModel( const char* tag )
 // feature starts, on a new map, and on every recentre.
 //-----------------------------------------------------------------------------
 bool g_bodyLoaded = false;
+
+// Everything an animated character knows between frames.
+struct PuppetState
+{
+	bool on = false;
+	float face = 0.0f;            // the way the body faces, world degrees
+	bool turning = false;         // the feet are catching up with the aim
+	DWORD aimUntil = 0;           // the gun stays up until then
+	DWORD busyUntil = 0;          // and for a reload, without turning the body
+	float aim = 0.0f;             // 0 lowered .. 1 pointed
+	Vector last = { 0, 0, 0 };    // the player, last frame
+	float vel[3] = { 0, 0, 0 };
+	float airSpeed = 0.0f, steadyFor = 0.0f;   // a ladder, if the game does not say
+	int rungsIn = 0;              // frames until the ladder is looked for again
+	int rungs = 0;                // 1 its own face was found, 2 only the wall behind it
+	float rungsYaw = 0.0f;
+	float slideTo[2] = { 0, 0 }, slide[2] = { 0, 0 };   // from the player to in front of it
+	float recentre = -1.0f;
+	float dt = 0.0f;
+	bool armed = false;
+	Vector gun = { 0, 0, 0 }, off = { 0, 0, 0 };   // the hands, world
+	QAngle gunAngles = { 0, 0, 0 };
+	Turn3 turn;                   // and the last bit of the gun's aim
+	bool turned = false;
+	unsigned swings = 0;          // of the game's melee, seen so far
+	float swing = -1.0f;          // seconds into this one
+	Gaze gaze;                    // where it looks
+};
+static PuppetState g_puppet;
+static const char* g_puppetHitClass = "none";
+static const char* ViewName( int mode );
 unsigned int g_bodyRecentre = ~0u;
 char g_bodyLevel[128] = "";
 // Where Blade's off hand sits on the controller: the wrist's offset from the
@@ -1827,6 +1901,21 @@ char g_bodyLevel[128] = "";
 // and a rotation of the fit. body_hand_* in the cfg.
 Vector g_bodyHandOffset = { -3.0f, 0.0f, -1.0f };
 QAngle g_bodyHandTune = { 0.0f, 0.0f, 0.0f };
+// Is the way clear from one point to another, or only blocked within `slack` of
+// the end (the thing itself)? For choosing what the off hand would pick up.
+bool GrabSight( const Vector& from, const Vector& to, float slack )
+{
+	if ( !g_collisionTrace.Valid() )
+		return true;
+	const int me = g_engine.GetLocalPlayer();
+	void* self = me > 0 && g_entities.Valid() ? g_entities.GetClientEntity( me ) : nullptr;
+	float fr = 1.0f;
+	bool solid = false;
+	const bool hit = g_collisionTrace.RayWorld( from, to, self, fr, solid );
+	return !solid && ( !hit || ( 1.0f - fr ) * GrabLen( GrabAdd( to, from, -1.0f ) ) <= slack );
+}
+
+float g_grabPitch = 20.0f;      // grab_point_pitch: below the drawn fingers' line
 float g_useHandPitch = 58.0f;   // menu_pointer_pitch: the controller's tilt to pointing
 bool g_bodyFingers = true;   // body_fingers: curl from SteamVR's hand skeleton
 
@@ -1940,6 +2029,162 @@ void BodyProofFail( const char* why )
 	LogError( "body proof: %s. OFF for this session.", why );
 }
 
+// body_character: whose body you have. The first four are the game's own models, read
+// from the player's install. The females walk with the game's female animations,
+// which is what Jessica and Elexis use themselves.
+struct BodyCharacter
+{
+	const char* value;        // body_character
+	const char* show;
+	const char* made;         // models/sinvr/<made>.mdl, from the launcher
+	const char* original;     // models/characters/<original>.mdl
+	bool female;
+	float panelLift;          // a thicker cuff pushes the wrist panels out, units
+};
+const BodyCharacter kBodyCharacters[] = {
+	{ "blade", "Blade", "blade_vr", "Blade/blade", false, 0.0f },
+	{ "jessica", "Jessica", "jessica_vr", "Jessica/Jessica", true, 0.0f },
+	{ "elexis", "Elexis", "elexis_vr", "Elexis/elexis", true, 0.0f },
+	{ "viktor", "Viktor", "viktor_vr", "CrimeLord/crimelord", false, 0.4f },
+	// Not in the menu: choosing Elexis again puts on, or takes off, what she wears in
+	// one of the game's own scenes. LAST, so the menu's list can stop before it.
+	{ "elexis2", "Elexis (other outfit)", "elexis2_vr", "Elexis/naked_elexis", true, 0.0f },
+};
+// body_soft_amount, in the order of soft_body.h.
+const char* const kSoftAmountNames[] = { "Off", "Low", "Medium", "High", "Ultra" };
+const char* const kSoftAmountValues[] = { "off", "low", "medium", "high", "ultra" };
+int SoftAmountFromName( const char* s )
+{
+	for ( int i = 0; i < kSoftAmounts; ++i )
+		if ( s && _stricmp( s, kSoftAmountValues[i] ) == 0 )
+			return i;
+	return kSoftHigh;
+}
+constexpr int kBodyCharacterCount = sizeof( kBodyCharacters ) / sizeof( kBodyCharacters[0] );
+constexpr int kBodyElexis = 2, kBodyElexis2 = 4, kBodyMenuCount = 4;
+int g_bodyCharacter = 0;
+
+int BodyCharacterFromName( const char* s )
+{
+	for ( int i = 0; i < kBodyCharacterCount; ++i )
+		if ( s && _stricmp( s, kBodyCharacters[i].value ) == 0 )
+			return i;
+	return 0;
+}
+
+// The walk that goes with the character. Only read again when it changes.
+void LoadBodyLegs()
+{
+	static int s_loaded = -1;
+	const int want = kBodyCharacters[g_bodyCharacter].female ? 1 : 0;
+	if ( !g_legs.Settings().enabled || s_loaded == want )
+		return;
+	s_loaded = want;
+	g_legs.Load( SiblingPath( want ? L"SE1\\models\\characters\\Humans\\female_shared.mdl"
+								   : L"SE1\\models\\characters\\Humans\\male_shared.mdl" ) );
+}
+
+// The menu: the next frame loads the new model and rereads everything built from
+// the old one's bones.
+void SetBodyCharacter( int who )
+{
+	if ( who < 0 || who >= kBodyCharacterCount || who == g_bodyCharacter )
+		return;
+	g_bodyCharacter = who;
+	g_bodyLoaded = false;
+}
+
+// The menu's own button for who is already being played. What to save, or null.
+const char* AgainBodyCharacter( int choice )
+{
+	if ( choice != kBodyElexis )
+		return nullptr;
+	const int to = g_bodyCharacter == kBodyElexis2 ? kBodyElexis : kBodyElexis2;
+	char file[MAX_PATH];
+	_snprintf_s( file, sizeof( file ), _TRUNCATE, "%s\\models\\characters\\%s.mdl", g_engine.GetGameDirectory(),
+				 kBodyCharacters[to].original );
+	if ( GetFileAttributesA( file ) == INVALID_FILE_ATTRIBUTES )
+		return nullptr;
+	SetBodyCharacter( to );
+	return kBodyCharacters[to].value;
+}
+
+bool LoadBodyCharacter( BodyProof& b, int who, char ( &file )[MAX_PATH], const char*& why )
+{
+	const BodyCharacter& c = kBodyCharacters[who];
+	// The reweighted copy (src/launcher/blade_vr.h) when it has been made: the
+	// same model, with finger joints that blend instead of tear.
+	char path[MAX_PATH], base[MAX_PATH];
+	_snprintf_s( file, sizeof( file ), _TRUNCATE, "%s\\models\\sinvr\\%s.mdl",
+				 g_engine.GetGameDirectory(), c.made );
+	const bool wantVr = g_config.GetBool( "body_reweighted", true );
+	const bool useVr = wantVr && GetFileAttributesA( file ) != INVALID_FILE_ATTRIBUTES;
+	if ( useVr )
+	{
+		_snprintf_s( path, sizeof( path ), _TRUNCATE, "models/sinvr/%s.mdl", c.made );
+	}
+	else
+	{
+		Log( "body proof: using %s's original finger weights (%s)", c.show,
+			 wantVr ? "not made yet -- start the game with sinvr_launcher.exe" : "body_reweighted = 0" );
+		_snprintf_s( path, sizeof( path ), _TRUNCATE, "models/characters/%s.mdl", c.original );
+		_snprintf_s( file, sizeof( file ), _TRUNCATE, "%s\\models\\characters\\%s.mdl",
+					 g_engine.GetGameDirectory(), c.original );
+	}
+	// Off the disk first: a missing file must not reach the engine, which would
+	// answer with its error model.
+	if ( GetFileAttributesA( file ) == INVALID_FILE_ATTRIBUTES )
+	{
+		why = "the model file is missing -- the loose branch is required";
+		return false;
+	}
+	const void* model = BodyLoadModelGuarded( path );
+	const char* name = BodyModelName( model );
+	Log( "body proof: LoadModel(\"%s\") -> %p, the engine calls it \"%s\"", path, model,
+		 name ? name : "<no name>" );
+	// The model's own name is the check that slot 13 really is LoadModel.
+	const char* stem = strrchr( path, '/' ) + 1;
+	_snprintf_s( base, sizeof( base ), _TRUNCATE, "%s", name ? name : "" );
+	_strlwr_s( base );
+	char want[64];
+	_snprintf_s( want, sizeof( want ), _TRUNCATE, "%s", stem );
+	_strlwr_s( want );
+	if ( !model || !strstr( base, want ) )
+	{
+		why = "LoadModel did not return the character's model (wrong slot, or the file is "
+			  "missing -- the loose branch is required)";
+		return false;
+	}
+	if ( !b.renderable.LoadBindPose( file ) )
+	{
+		why = "could not read the bind pose from the model on disk";
+		return false;
+	}
+	b.renderable.SetModel( model );
+	b.renderable.SetBladeSkeleton( who == 0 );
+	if ( who != 0 )
+	{
+		char blade[MAX_PATH];
+		_snprintf_s( blade, sizeof( blade ), _TRUNCATE, "%s\\models\\characters\\Blade\\blade.mdl",
+					 g_engine.GetGameDirectory() );
+		std::unique_ptr<BodyRenderable> ref( new BodyRenderable );
+		const int n = ref->LoadBindPose( blade ) ? b.renderable.UseRestFingersOf( *ref ) : 0;
+		Log( "body: %s -- %d finger joint(s) rest as Blade's, for his grips; %d extra bone(s) "
+			 "ride on the limbs", c.show, n, b.renderable.Riders() );
+	}
+	else if ( Skeleton().Count() )
+	{
+		b.renderable.ApplySkeleton( Skeleton() );
+	}
+	// Built from the old model's bones: make them again.
+	b.gunModel = nullptr;
+	b.gunMapped = false;
+	g_gripGeneration = ~0u;
+	g_hudPanel.SetLift( c.panelLift );
+	LoadBodyLegs();
+	return true;
+}
+
 void BodyProofFrame( bool levelUp )
 {
 	BodyProof& b = Body();
@@ -1953,45 +2198,26 @@ void BodyProofFrame( bool levelUp )
 	if ( !g_bodyLoaded )
 	{
 		g_bodyLoaded = true;
-		// The reweighted copy (tools/hand_pose/blade_reweight.py) when it has been
-		// made: the same Blade, with finger joints that blend instead of tear.
-		const char* path = "models/characters/blade/blade.mdl";
-		char vrFile[MAX_PATH];
-		_snprintf_s( vrFile, sizeof( vrFile ), _TRUNCATE, "%s\\models\\sinvr\\blade_vr.mdl",
-					 g_engine.GetGameDirectory() );
-		const bool useVr = g_config.GetBool( "body_reweighted", true ) &&
-						   GetFileAttributesA( vrFile ) != INVALID_FILE_ATTRIBUTES;
-		if ( useVr )
-			path = "models/sinvr/blade_vr.mdl";
-		else
-			Log( "body proof: using Blade's original finger weights (%s)",
-				 g_config.GetBool( "body_reweighted", true )
-					 ? "no models\\sinvr\\blade_vr.mdl -- start the game with sinvr_launcher.exe to make it"
-					 : "body_reweighted = 0" );
-		const void* model = BodyLoadModelGuarded( path );
-		const char* name = BodyModelName( model );
-		Log( "body proof: LoadModel(\"%s\") -> %p, the engine calls it \"%s\"", path, model,
-			 name ? name : "<no name>" );
-		// The model's own name is the check that slot 13 really is LoadModel.
-		if ( !model || !name || !strstr( name, "blade" ) )
+		// Whoever was asked for; Blade if their model is missing or odd.
+		char file[MAX_PATH] = "";
+		const char* why = nullptr;
+		if ( !LoadBodyCharacter( b, g_bodyCharacter, file, why ) )
 		{
-			BodyProofFail( "LoadModel did not return Blade's model (wrong slot, or the file "
-						   "is missing -- the loose branch is required)" );
-			return;
+			if ( g_bodyCharacter == 0 )
+			{
+				BodyProofFail( why );
+				return;
+			}
+			LogError( "body: %s cannot be used (%s) -- playing as Blade",
+					  kBodyCharacters[g_bodyCharacter].show, why );
+			g_bodyCharacter = 0;
+			if ( !LoadBodyCharacter( b, 0, file, why ) )
+			{
+				BodyProofFail( why );
+				return;
+			}
 		}
-		b.renderable.SetModel( model );
-
-		char file[MAX_PATH];
-		if ( useVr )
-			strncpy_s( file, vrFile, _TRUNCATE );
-		else
-			_snprintf_s( file, sizeof( file ), _TRUNCATE, "%s\\models\\characters\\Blade\\blade.mdl",
-						 g_engine.GetGameDirectory() );
-		if ( !b.renderable.LoadBindPose( file ) )
-		{
-			BodyProofFail( "could not read the bind pose from blade.mdl on disk" );
-			return;
-		}
+		Log( "body: playing as %s", kBodyCharacters[g_bodyCharacter].show );
 		Log( "body proof: %d bones read from %s", b.renderable.NumBones(), file );
 		if ( b.renderable.HandsOnly() )
 			Log( "body proof: HANDS ONLY -- keeping %d bones (forearms, hands, fingers), the "
@@ -2213,6 +2439,22 @@ void BodyProofLogState()
 		 !g_bodyLoaded ? "waiting for a level"
 					   : ( b.renderable.Placed() ? "placed and drawing" : "loaded, not placed" ),
 		 b.draws, b.drewNothing, b.lastResult, b.lastCamGap, b.drawFaults );
+	if ( b.renderable.Show() >= BodyRenderable::kShowFull )
+		Log( "body: %s | neck %.1f below the eyes, %.0f deg lean looking down | legs at %.2f of "
+			 "their height to stand on the floor", kBodyCharacters[g_bodyCharacter].show,
+			 g_neckLength, g_lookLeanDeg, b.renderable.LegScale() );
+	if ( g_puppet.on )
+	{
+		g_bodyAnim.LogState();
+		Log( "view: %s x%.1f | gun up %.2f | %u frames pointed at a person, %u helped, last class %s | "
+			 "looks at %s, %u eye fault(s) | %u swing(s)",
+			 ViewName( g_third.Settings().mode ), g_third.Scale(), g_puppet.aim, g_third.People(), g_third.Helped(),
+			 g_puppetHitClass, g_puppet.gaze.AtPlayer() ? "you" : "the crosshair", b.eyes.faults, g_viewModelAnim.Swings() );
+	}
+	if ( b.renderable.HasSoft() || b.renderable.HasGlutes() )
+		Log( "body: soft parts (%s) up to %.1f deg, %.1f at most so far | glutes %s, %.2f units at most",
+			 kSoftAmountValues[g_softAmount], g_softDeg, b.renderable.SoftMax(),
+			 b.renderable.HasGlutes() ? "yes" : g_bodyCharacter == kBodyElexis2 ? "no" : "NOT in this model (start the launcher once)", b.renderable.GluteMax() );
 	Log( "body proof: %s | drawn %u time(s) right after the gun, %u after a nearby model "
 		 "(unarmed) | hand placed on the controller %u time(s), empty gun hand %u, arm IK solved %u | arm "
 		 "lengths %.1f + %.1f",
@@ -2351,6 +2593,8 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 	// menu -- the player still has a head and still needs to look around.
 	// Everything that issues a COMMAND or draws a gameplay overlay does not.
 	const bool gameplay = inGame && !uiVisible;
+	g_thirdInGame = inGame;
+	g_thirdGameplay = gameplay;
 
 	// For crash reports: "it crashes at the title screen" is a menu state, so
 	// the breadcrumbs need to say which one the game was in.
@@ -2375,10 +2619,29 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 	// question lives. One shot, the first time we are in a map.
 	// server.dll exists only inside a map, so this binds lazily rather than
 	// latching a failure at startup.
+	if ( inGame )
+		DrawDistance().Install();
+	if ( inGame )
+	{
+		static char s_ladderMap[128] = "";
+		const char* lvl = g_engine.GetLevelName();
+		if ( lvl && *lvl && _stricmp( lvl, s_ladderMap ) )
+		{
+			strncpy_s( s_ladderMap, lvl, _TRUNCATE );
+			char file[MAX_PATH];
+			_snprintf_s( file, sizeof( file ), _TRUNCATE, "%s\\%s", g_engine.GetGameDirectory(), lvl );
+			const bool read = Ladders().Load( file );
+			Log( "ladders: %s%s, %u of them, rungs known for %d, %u places to step off", lvl, read ? "" : " could not be read",
+				 (unsigned)Ladders().All().size(), Ladders().WithRungs(), (unsigned)Ladders().Steps().size() );
+		}
+	}
 	if ( inGame && Movement().Enabled() && !Movement().Bound() )
 	{
 		if ( Movement().Bind() )
+		{
 			Movement().Hook( g_config.GetInt( "server_movement_slot", 1 ) );
+			Climbing().Hook( Movement().Interface() );
+		}
 	}
 	// The shot probe rides on the same lazy binding: the server's trace comes
 	// from engine.dll, which is always loaded, but there is no point hooking the
@@ -2492,8 +2755,14 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 		// while the scene's camera stayed put, so giving the head back what the
 		// body took dragged the view, and Jessica's script met a player who was
 		// not where the map had put them. The head still moves; the body stays.
+		//
+		// ---- NOR WHERE THE HEAD IS A CAMERA -----------------------------------
+		//
+		// In the animated third person and board views the headset is not the
+		// character's head. Walking the room moves the view; it must not walk the
+		// character -- on a ladder it dragged them off it.
 		const bool sixdofLive = gameplay && g_camera.PositionalTracking() && !g_inVehicle &&
-								!g_camera.PlayerFrozen();
+								!g_camera.PlayerFrozen() && !g_third.Animated();
 		// The head's facing and tilt shape the deadzone -- see SixDofSettings.
 		// Roll only reads as a lean while the head is roughly level: looking
 		// steeply up or down trades yaw and roll into each other.
@@ -2502,6 +2771,16 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 			( fabsf( headAngles.x ) < 60.0f ) ? g_camera.HeadRoll() : 0.0f;
 		Movement().SetBodyTarget( g_camera.PositionalOffset(), sixdofLive,
 								  headAngles.y, leanRoll );
+		// 2: FL_DUCKING.
+		Movement().SetStickSpeed( g_input.StickSpeedNow(), ( g_playerFlags & 2 ) != 0 );
+		{
+			const VRInputState& li = g_vr->Input();
+			const bool stick = gameplay && li.valid;
+			Climbing().SetStick( stick ? li.moveX : 0.0f, stick ? li.moveY : 0.0f, g_input.Settings().moveDeadzone );
+			Climbing().SetSpeed( g_input.StickSpeedNow() );
+			Movement().SetHeld( Climbing().OnLadder() );
+			g_input.SetOnLadder( Climbing().OnLadder() );
+		}
 
 		// The engine's own trace, and the local player to skip -- without the
 		// skip every sweep stops at zero range on the player's own hull, which
@@ -2681,6 +2960,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 					const int flags = *reinterpret_cast<const int*>(
 						reinterpret_cast<const unsigned char*>( player ) +
 						g_playerFlagsOffset );
+					g_playerFlags = flags;
 					g_camera.SetPlayerFrozen( ( flags & kFlFrozen ) != 0 );
 				}
 				if ( player && g_viewOffsetOffset >= 0 )
@@ -2705,11 +2985,12 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 			// or shift the view compensation. Held to a clean zero rather than
 			// simply skipped, so re-entering gameplay does not inherit whatever
 			// the compensation happened to be when the menu opened.
-			if ( gameplay )
+			if ( gameplay && !g_third.Animated() )   // there, crouching is only looking lower
 			{
 				g_physicalCrouch.Update( *g_vr, g_camera.StandingHeight(),
 						 g_camera.HaveStandingHeight(), viewOffsetZ );
-				g_camera.SetDuckCompensation( g_physicalCrouch.ViewCompensation() );
+				g_camera.SetDuckCompensation( g_physicalCrouch.ViewCompensation() +
+											  FollowCrouchLift( viewOffsetZ ) );
 				g_input.SetPhysicalCrouch( g_physicalCrouch.Crouching() );
 			}
 			else
@@ -2734,7 +3015,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 				// TwoHanded::Update.
 				// ...and not while a manual reload has the off hand, or seating the
 				// magazine would take the foregrip and swing the aim.
-				g_twoHanded.SetWeaponInHand( !Pad().Active() && g_viewModelAnim.WeaponInHand() &&
+				g_twoHanded.SetWeaponInHand( !ButtonsOnly() && g_viewModelAnim.WeaponInHand() &&
 											 g_manualReload.Idle() );
 				g_twoHanded.Update( *g_vr );
 				g_camera.SetTwoHanded( g_twoHanded.Active(),
@@ -2789,7 +3070,11 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 		// ONE writer, deliberately. Two calls would each track their own idea of
 		// whether the flag is wanted and the last one to clear it would win --
 		// exactly the +duck two-writer bug that got a player stuck crouching.
-		g_camera.SetForceHeadAim( g_melee.AimForward() || g_input.UseAimHead() );
+		//
+		// Use only where it cannot be lent the gaze by itself: turning the whole
+		// aim took the laser dot, and any shot, off the gun while the grip was held.
+		g_camera.SetForceHeadAim( g_melee.AimForward() ||
+								  ( g_input.UseAimHead() && !OffUse().OwnsUse() ) );
 
 		// ---- WHICH MAP ARE WE ON -------------------------------------------
 		//
@@ -2992,6 +3277,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 			}
 		}
 
+		g_camera.SetBeforeAim( &ThirdPersonFrame );
 		g_camera.Apply( g_engine, *g_vr );
 
 		// AFTER Apply -- the drive state and the head's own angles are both
@@ -3098,7 +3384,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 			const HmdPose& head = g_vr->Hmd();
 			if ( head.valid )
 			{
-				const ControllerPose& offHand = g_vr->OffHand();
+				const ControllerPose& offHand = g_vr->RealOffHand();
 
 				const bool moveByController =
 					( g_input.Settings().movementDirection == kMoveDirController ) &&
@@ -3161,7 +3447,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 		// The grenade belt before input, like the holsters: its grab owns the
 		// gun hand's grip press, and its held grenade is +grenade.
 		{
-			if ( gameplay && !g_vrMenu.IsOpen() && g_vr && !Pad().Active() )
+			if ( gameplay && !g_vrMenu.IsOpen() && g_vr && !ButtonsOnly() )
 				g_grenadeBelt.Update( *g_vr, g_wheelInventory.Grenades(),
 									  g_manualReload.Idle() && !g_twoHanded.Engaged() );
 			else
@@ -3178,7 +3464,8 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 			// whether the hand is in a zone at that moment.
 			// Reaching, swinging and loading by hand need hands; a pad has a
 			// button for each, and the game's own reload animation.
-			const bool pad = Pad().Active();
+			const bool pad = ButtonsOnly();
+			g_input.SetHandsFree( g_third.Animated() && !Pad().Active() );
 			if ( pad )
 			{
 				g_melee.Release( g_engine );
@@ -3189,9 +3476,11 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 				Body().slideBack = 0.0f;
 				Body().magOnHip = false;
 				Body().magHidden = Body().magInHand = Pad().MagOut();
-				UpdatePadHands();
+				if ( Pad().Active() )
+					UpdatePadHands();
 				g_input.SetReloadBlocks( false, false );
 				g_input.SetUseBlock( false );
+				Grab().Frame( false, false, dt );
 			}
 			else
 				g_holsters.Update( *g_vr );
@@ -3222,11 +3511,18 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 										 g_manualReload.BlockReloadButton() );
 				// The off grip is a magazine at the hip or during a reload, and
 				// the foregrip on the gun: +use only when it is none of those.
-				g_input.SetUseBlock( g_twoHanded.Engaged() || g_grenadeBelt.AtBelt() ||
-									 g_grenadeBelt.Busy() ||
-									 ( g_manualReload.Active() &&
-									   ( !g_manualReload.Idle() ||
-										 g_manualReload.OffHandAtPouch() ) ) );
+				const bool gripTaken = g_twoHanded.Engaged() || g_grenadeBelt.AtBelt() ||
+									   g_grenadeBelt.Busy() ||
+									   ( g_manualReload.Active() &&
+										 ( !g_manualReload.Idle() ||
+										   g_manualReload.OffHandAtPouch() ) );
+				// Then something to pick up (sdk/hand_grab.h), and only then Use.
+				const VRInputState& gi = g_vr->Input();
+				const bool grabbing = Grab().Frame( gi.valid && gi.use, !gripTaken && !g_inVehicle, dt );
+				g_input.SetUseBlock( gripTaken || grabbing );
+				if ( Grab().TakeClick() )
+					g_input.ClickUse();
+				g_haptics.OnGrab( *g_vr, Grab().TakePulse() );
 			}
 
 			g_input.Apply( g_engine, g_vr->Input(), g_camera, dt, moveYawOffset );
@@ -3359,7 +3655,8 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 				const CViewSetup* mvs = Stereo().ViewSetup();
 				if ( mvs )
 				{
-					const Vector& moff = g_camera.PositionalOffset();
+					// Life size, round the seat, whatever the view's scale.
+					const Vector moff = AtSeat( g_camera.PositionalOffset() );
 					const Vector headWorld = { mvs->origin.x + moff.x,
 											   mvs->origin.y + moff.y,
 											   mvs->origin.z + moff.z };
@@ -3396,7 +3693,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 					// The buttons have the pointer while they are up; the game's
 					// own is parked, so nothing behind them can be clicked.
 					const bool sceneHasPointer = g_menuScene.MenuFrame(
-						*g_vr, g_camera, headWorld, mvs->origin, sceneReopened );
+						*g_vr, g_camera, headWorld, AtSeat( mvs->origin ), sceneReopened );
 					if ( sceneHasPointer )
 						g_menuPointer.Release();
 					else
@@ -3457,8 +3754,11 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 		{
 			void* vm = g_viewModel.ResolveViewModel( g_engine );
 			if ( vm )
-				g_viewModelAnim.SetPlayGestures( Pad().Active() && Pad().Settings().animations );
+			{
+				g_viewModelAnim.SetPlayGestures( g_third.Animated() || ( Pad().Active() && Pad().Settings().animations ),
+												 g_third.Animated() );
 				g_viewModelAnim.Apply( vm );
+			}
 		}
 
 		// Vibration from the same stream: each fire sequence is one shot as the
@@ -3590,6 +3890,8 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 									 WeaponWheel::Key( i ) );
 						g_weaponWheel.LoadSnapshot( i, path );
 					}
+					if ( g_vr->Input().view )
+						ToggleThirdPerson();
 					if ( const int pick = g_vr->Input().weaponPick )
 					{
 						if ( pick <= WeaponWheel::kItems && items[pick - 1].owned &&
@@ -3618,30 +3920,36 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 					}
 					// The VR HUD's ammo panel, on the gun hand's wrist.
 					{
-						const ControllerPose& gh = g_vr->WeaponHand();
+						const ControllerPose& gh = g_vr->RealWeaponHand();
 						Vector vmo;
 						QAngle vma;
 						const bool posed = g_viewModel.LastPose( vmo, vma );
+						if ( g_third.Animated() )
+						{
+							// On the player's own hand; the gun is in the character's.
+							vma = ComposeWeaponAngles( gh.angles, g_useHandPitch, 0.0f, 0.0f );
+							vma.y = g_camera.RoomYawToWorld( vma.y );
+						}
 						const Vector go = g_camera.WorldOffsetForRoomPos( gh.position );
 						const HudReading hr = g_wheelInventory.Hud();
 						g_hudPanel.Update( hr, gh.valid && posed && gameplay,
-										   Vector{ vmBase.x + go.x, vmBase.y + go.y, vmBase.z + go.z },
+										   AtSeat( Vector{ vmBase.x + go.x, vmBase.y + go.y, vmBase.z + go.z } ),
 										   vma, g_vr->IsLeftHanded() );
-						g_hudPanel.SetBeltGrenades( g_grenadeBelt.Settings().enabled && !Pad().Active() );
+						g_hudPanel.SetBeltGrenades( g_grenadeBelt.Settings().enabled && !ButtonsOnly() );
 						g_hudPanel.SetClipMax( ClipSizeFor( g_viewModelAnim.CurrentModelKey() ) );
 						{
-							const ControllerPose& oh = g_vr->OffHand();
+							const ControllerPose& oh = g_vr->RealOffHand();
 							const Vector oo = g_camera.WorldOffsetForRoomPos( oh.position );
 							const QAngle oa = { oh.angles.x, g_camera.RoomYawToWorld( oh.angles.y ),
 												oh.angles.z };
 							g_hudPanel.UpdateWrist( oh.valid && gameplay,
-													Vector{ vmBase.x + oo.x, vmBase.y + oo.y,
-															vmBase.z + oo.z },
+													AtSeat( Vector{ vmBase.x + oo.x, vmBase.y + oo.y,
+																	vmBase.z + oo.z } ),
 													oa, g_vr->IsLeftHanded() );
 							if ( Pad().Active() )
 							{
 								// Low in the view, across from the gun.
-								const Vector& po = g_camera.PositionalOffset();
+								const Vector po = AtSeat( g_camera.PositionalOffset() );
 								const Vector e = { vs->origin.x + po.x, vs->origin.y + po.y,
 												   vs->origin.z + po.z };
 								Vector f, r, u;
@@ -3714,14 +4022,14 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 						}
 					}
 					const HmdPose& wh = g_vr->Hmd();
-					const ControllerPose& wo = g_vr->OffHand();
+					const ControllerPose& wo = g_vr->RealOffHand();
 					const Vector who = g_camera.WorldOffsetForRoomPos( wh.position );
 					const Vector woo = g_camera.WorldOffsetForRoomPos( wo.position );
 					const bool held = g_vr->Input().weaponMenu && wo.valid && wh.valid &&
 									  g_manualReload.Idle() && !g_vrMenu.IsOpen();
 					const int pick = g_weaponWheel.Update(
-						*g_vr, held, Vector{ vmBase.x + woo.x, vmBase.y + woo.y, vmBase.z + woo.z },
-						Vector{ vmBase.x + who.x, vmBase.y + who.y, vmBase.z + who.z },
+						*g_vr, held, AtSeat( Vector{ vmBase.x + woo.x, vmBase.y + woo.y, vmBase.z + woo.z } ),
+						AtSeat( Vector{ vmBase.x + who.x, vmBase.y + who.y, vmBase.z + who.z } ),
 						QAngle{ wh.angles.x, g_camera.RoomYawToWorld( wh.angles.y ), 0.0f }, items );
 					if ( pick > 0 )
 					{
@@ -3741,7 +4049,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 						const WheelGunPose& pp = g_weaponWheel.Pose( 0 );
 						const void* pm = items[0].model ? items[0].model : pp.model;
 						const ZoneBox& hz = g_zones.Get( kZoneHolsterHip );
-						if ( g_holsterShowPistol && hb.enabled && hb.renderable.HandsOnly() &&
+						if ( g_holsterShowPistol && !g_third.Animated() && hb.enabled && hb.renderable.HandsOnly() &&
 							 items[0].owned && !items[0].active && pp.valid && pm && wh.valid &&
 							 g_holsters.Settings().enabled && g_holsters.Settings().hipSlot == 1 &&
 							 hz.Valid() )
@@ -3819,7 +4127,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 							if ( g_nadeModel )
 								Log( "grenades: frag_grenade model found -- the belt can be drawn" );
 						}
-						if ( bs.enabled && !Pad().Active() && g_nadeModel && gb.enabled && wh.valid )
+						if ( bs.enabled && !ButtonsOnly() && g_nadeModel && gb.enabled && wh.valid )
 						{
 							Vector bo;
 							float byaw;
@@ -3889,7 +4197,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 				// The VR settings menu: its panel and the pointer, from the same
 				// base as the hands.
 				if ( g_vr && g_vrMenu.IsOpen() )
-					g_vrMenu.Update( *g_vr, g_camera, vmBase, dt );
+					g_vrMenu.Update( *g_vr, g_camera, AtSeat( vmBase ), dt );
 
 				// Use and carrying, from the off hand (sdk/off_hand_use.h). It
 				// points as the menu pointer does. Not on a pad, whose off hand is
@@ -3897,14 +4205,28 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 				if ( g_vr )
 				{
 					const ControllerPose& uh = g_vr->OffHand();
-					if ( uh.valid && !Pad().Active() && !g_inVehicle )
+					if ( uh.valid && !ButtonsOnly() && !g_inVehicle )
 					{
 						const Vector uo = g_camera.WorldOffsetForRoomPos( uh.position );
 						const Vector palm = { vmBase.x + uo.x, vmBase.y + uo.y, vmBase.z + uo.z };
-						QAngle ua = ComposeWeaponAngles( uh.angles, g_useHandPitch, 0.0f, 0.0f );
+						// Along the drawn hand's fingers. The menu's pointer is a pen,
+						// held far more tilted, and about the wrong axis for a hand
+						// held palm down.
+						QAngle ua = ComposeWeaponAngles( uh.angles, g_bodyHandTune.x, 0.0f, 0.0f );
 						ua.y = g_camera.RoomYawToWorld( ua.y );
 						Vector uf, ur, uu;
 						AnglesToBasis( ua, uf, ur, uu );
+						// The palm of a right hand faces left. The more it faces the
+						// floor, the further below the fingers the hand reaches.
+						const float side = g_vr->IsLeftHanded() ? -1.0f : 1.0f;
+						const Vector palmOut = { ur.x * side, ur.y * side, ur.z * side };
+						{
+							const float down = palmOut.z < 0.0f ? -palmOut.z : 0.0f;
+							const float t = g_grabPitch * down * 0.01745329252f;
+							const float c = cosf( t ), s = sinf( t );
+							uf = Vector{ uf.x * c + palmOut.x * s, uf.y * c + palmOut.y * s,
+										 uf.z * c + palmOut.z * s };
+						}
 						constexpr float kReach = 64.0f;
 						Vector target = { palm.x + uf.x * kReach, palm.y + uf.y * kReach,
 										  palm.z + uf.z * kReach };
@@ -3927,6 +4249,41 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 								target = hit;
 						}
 						OffUse().SetHand( palm, uf, target );
+
+						// For picking up: the palm as drawn, a little off the
+						// controller's own point. Learned from the last frame's hand,
+						// while it is the player's and not posed on the gun.
+						{
+							static Matrix3x4 lastCtl = {};
+							static Vector palmOff = { 0.0f, 0.0f, 0.0f };
+							GrabHand gh;
+							gh.frame = GrabMatrix( ua, palm );
+							float drawn[3];
+							if ( lastCtl.m[0][0] != 0.0f && !g_vr->Input().offHandGrip && !g_twoHanded.Engaged() &&
+								 OffPalmWorld( Body(), drawn ) )
+							{
+								const Vector l = GrabUnrotate( lastCtl,
+									GrabAdd( Vector{ drawn[0], drawn[1], drawn[2] }, GrabOrigin( lastCtl ), -1.0f ) );
+								if ( GrabLen( l ) < 8.0f )
+									palmOff = GrabAdd( palmOff, GrabAdd( l, palmOff, -1.0f ), 0.1f );
+							}
+							lastCtl = gh.frame;
+							const Vector at = GrabAdd( palm, GrabRotate( gh.frame, palmOff ) );
+							gh.frame.m[0][3] = at.x;
+							gh.frame.m[1][3] = at.y;
+							gh.frame.m[2][3] = at.z;
+							gh.dir = uf;
+							gh.palmOut = palmOut;
+							const Vector& po = g_camera.PositionalOffset();
+							gh.head = Vector{ vmBase.x + po.x, vmBase.y + po.y, vmBase.z + po.z };
+							const float turn = g_camera.RoomYawToWorld( 0.0f ) * 0.01745329252f;
+							const float ts = sinf( turn ), tc = cosf( turn );
+							const Vector& v = uh.velocity;
+							gh.velocity = Vector{ v.x * tc - v.y * ts, v.x * ts + v.y * tc, v.z };
+							Grab().SetHand( gh );
+							Grab().ChooseTarget( &GrabSight );
+						}
+						OffUse().SetGaze( g_camera.ViewAngles() );
 					}
 					else
 						OffUse().ClearHand();
@@ -3951,8 +4308,10 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 				// Blade's off hand on the off-hand controller -- the same base
 				// and the same room-to-world mapping as the gun and the hand
 				// markers, so the three can never drift apart.
-				if ( g_vr && Body().enabled && Body().renderable.HandsOnly() &&
-					 Body().renderable.NumBones() > 0 && g_vr->OffHand().valid )
+				if ( g_vr && g_third.Animated() )
+					PosePuppet( *vs );
+				else if ( g_vr && Body().enabled && Body().renderable.HandsOnly() &&
+						  Body().renderable.NumBones() > 0 && g_vr->OffHand().valid )
 				{
 					const ControllerPose& off = g_vr->OffHand();
 					// The head, for the arm IK's shoulder estimate -- through the
@@ -3968,10 +4327,20 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 					Body().renderable.SetHead( Vector{ vmBase.x + ho.x, vmBase.y + ho.y,
 													   vmBase.z + ho.z },
 											   bodyYawWorld, hmd.valid );
+					Body().renderable.SetThirdPerson( g_third.Active(), g_third.ShowHead(),
+						QAngle{ hmd.angles.x, g_camera.RoomYawToWorld( hmd.angles.y ), hmd.angles.z } );
 					{
 						const BodyFrameState& bfs = BodyFrameNow();
-						const Vector no = g_camera.WorldOffsetForRoomPos( bfs.neck );
-						const Vector neckW = { vmBase.x + no.x, vmBase.y + no.y, vmBase.z + no.z };
+						Vector hf, hr, hu;
+						AnglesToBasis( hmd.angles, hf, hr, hu );
+						const Vector pivot = {
+							hmd.position.x - hf.x * kNeckPivotBack - hu.x * kNeckPivotDown,
+							hmd.position.y - hf.y * kNeckPivotBack - hu.y * kNeckPivotDown,
+							hmd.position.z - hf.z * kNeckPivotBack - hu.z * kNeckPivotDown };
+						const Vector no = g_camera.WorldOffsetForRoomPos( pivot );
+						// Height from where the eyes would be with the head level.
+						const Vector neckW = { vmBase.x + no.x, vmBase.y + no.y,
+											   vmBase.z + no.z + kNeckPivotDown - g_neckLength };
 						// Planted feet: a spot in the ROOM the feet stand on. Head
 						// movement inside a step's reach leans the body over them;
 						// past it the feet step after the head (and the legs walk).
@@ -3993,29 +4362,29 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 						{
 							if ( !s_anchorOk )
 							{
-								s_anchor = bfs.neck;
+								s_anchor = pivot;
 								s_anchorOk = true;
 							}
-							float dx = bfs.neck.x - s_anchor.x, dy = bfs.neck.y - s_anchor.y;
+							float dx = pivot.x - s_anchor.x, dy = pivot.y - s_anchor.y;
 							float d = sqrtf( dx * dx + dy * dy );
 							if ( d > g_leanStep )
 								s_stepping = true;
 							if ( d > g_leanMax )      // never lean past the limit
 							{
-								s_anchor.x = bfs.neck.x - dx * g_leanMax / d;
-								s_anchor.y = bfs.neck.y - dy * g_leanMax / d;
+								s_anchor.x = pivot.x - dx * g_leanMax / d;
+								s_anchor.y = pivot.y - dy * g_leanMax / d;
 							}
 							if ( s_stepping && ldt > 0.0f && ldt < 0.25f )
 							{
 								const float k = 1.0f - expf( -ldt / 0.12f );
-								s_anchor.x += ( bfs.neck.x - s_anchor.x ) * k;
-								s_anchor.y += ( bfs.neck.y - s_anchor.y ) * k;
+								s_anchor.x += ( pivot.x - s_anchor.x ) * k;
+								s_anchor.y += ( pivot.y - s_anchor.y ) * k;
 							}
-							dx = bfs.neck.x - s_anchor.x;
-							dy = bfs.neck.y - s_anchor.y;
+							dx = pivot.x - s_anchor.x;
+							dy = pivot.y - s_anchor.y;
 							if ( s_stepping && dx * dx + dy * dy < 1.0f )
 								s_stepping = false;
-							s_anchor.z = bfs.neck.z;
+							s_anchor.z = pivot.z;
 							const Vector ao = g_camera.WorldOffsetForRoomPos( s_anchor );
 							feetW = Vector{ vmBase.x + ao.x, vmBase.y + ao.y, neckW.z };
 						}
@@ -4025,7 +4394,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 						const float pitch = hmd.angles.x;
 						const float lookDown = pitch > 15.0f ? ( pitch > 60.0f ? 1.0f : ( pitch - 15.0f ) / 45.0f )
 															 : 0.0f;
-						const float back = g_leanBackDeg * lookDown;
+						const float back = g_lookLeanDeg * lookDown * lookDown * ( 3.0f - 2.0f * lookDown );
 						Body().renderable.SetTorso( neckW, bodyYawWorld, hmd.valid && bfs.valid,
 													feetOff, back );
 						// Walking legs: driven by how fast the FEET move over the
@@ -4042,9 +4411,22 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 							s_have = true;
 							const bool legsOn = g_legs.Settings().enabled && g_legs.Loaded() &&
 												Body().renderable.Show() >= BodyRenderable::kShowFull;
+							// The floor: from the engine's own eye. vmBase has a physical
+							// crouch's duck added back, and is that much too high.
+							const float floorZ = vs->origin.z - g_lastViewOffsetZ;
+							const bool haveFloor = g_lastViewOffsetZ > 1.0f;
+							// 64: the game's eye over the floor, standing.
+							const float standNeck = 64.0f - g_neckLength;
+							const float crouch = haveFloor
+								? BodyRenderable::CrouchAmount( neckW.z - floorZ, standNeck ) : 0.0f;
 							if ( legsOn )
-								g_legs.Update( ldt, vel, bodyYawWorld, g_physicalCrouch.Crouching() );
+								g_legs.Update( ldt, vel, bodyYawWorld, crouch );
 							Body().renderable.SetLegPose( legsOn, &g_legs );
+							Body().renderable.SetFloor( floorZ, haveFloor, ldt, standNeck, crouch,
+														legsOn ? g_legs.Moving() : 0.0f );
+							Body().renderable.UpdateSoft( ldt, bodyYawWorld,
+								legsOn ? 0.2f * g_legs.StepBob() : 0.0f, g_softDeg, g_softSquish,
+								g_softAmount );
 						}
 					}
 					// Finger curl from the same physical hand. Unbound or untracked
@@ -4099,9 +4481,10 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 						if ( wh.valid )
 						{
 							const Vector wo = g_camera.WorldOffsetForRoomPos( wh.position );
-							BodyAngleMatrix( QAngle{ wh.angles.x,
-													 g_camera.RoomYawToWorld( wh.angles.y ),
-													 wh.angles.z },
+							BodyAngleMatrix( g_camera.TurnWorldAngles(
+												 QAngle{ wh.angles.x,
+														 g_camera.RoomYawToWorld( wh.angles.y ),
+														 wh.angles.z } ),
 											 Vector{ vmBase.x + wo.x, vmBase.y + wo.y,
 													 vmBase.z + wo.z },
 											 bp.weaponCtrlWorld );
@@ -4131,7 +4514,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 						Body().pouchYaw = bodyYawWorld;
 						Body().pouchValid = hmd.valid;
 						// The floor under the player, for the dropped magazine.
-						Body().floorZ = vmBase.z - g_lastViewOffsetZ;
+						Body().floorZ = vs->origin.z - g_lastViewOffsetZ;
 					}
 					// Two hands on the gun: the off hand takes the game's left hand.
 					// A pad's off hand is always on the gun: there is nothing else
@@ -4211,7 +4594,7 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 
 		// Hand the frame's head displacement to the renderer before it snapshots
 		// CViewSetup, so both eyes are built from the same position.
-		Stereo().SetPositionalOffset( g_camera.PositionalOffset() );
+		Stereo().SetPositionalOffset( ViewOffset() );
 
 		// Zone boxes, before the eye passes so they are part of the world the
 		// passes render. The head's world origin is the base view origin plus
@@ -4360,6 +4743,13 @@ void __fastcall ViewRenderBody( void* thisptr, void* edx, vrect_t* rect )
 					// The reticle follows the weapon, the way the game's own
 					// HUD crosshair does.
 					g_laserDot.SetWeapon( g_viewModel.CurrentModelKey() );
+					{
+						Vector at;
+						const bool have = g_third.Crosshair( at );
+						const Vector vo = ViewOffset();
+						g_laserDot.SetThirdPerson( g_third.Active(),
+							Vector{ vs->origin.x + vo.x, vs->origin.y + vo.y, vs->origin.z + vo.z }, have, at );
+					}
 
 					g_laserDot.Draw( dotOrigin, g_camera.LastWritten(),
 						     g_camera.AimConvergence(), self );
@@ -4581,7 +4971,7 @@ void RunSanityCheck()
 // The release this build is. Logged first thing, so a log from someone else's
 // machine says which build it came from -- the 2026-09-11 crash could not be
 // matched to one, because nothing in it said.
-constexpr const char* kSinVRVersion = "2.0.0";
+constexpr const char* kSinVRVersion = "2.1.0";
 
 // When this DLL was compiled, as 20261223.0237: tells two builds of one version
 // apart. build.bat compiles this file every time.
@@ -4880,8 +5270,12 @@ DWORD WINAPI FaultFreezeWatch( LPVOID )
 bool g_vrMenuAdvanced = false;
 float g_vrMenuOpacity = 1.0f;
 
+static const char* const kDrawDistNames[] = { "Original", "1.5x", "2x", "3x", "No limit" };
+static const char* const kDrawDistValues[] = { "1", "1.5", "2", "3", "0" };
 static const char* const kInputDeviceNames[] = { "Automatic", "Motion controllers", "Gamepad" };
 static const char* const kInputDeviceValues[] = { "auto", "motion", "gamepad" };
+static const char* const kGyroNames[] = { "Off", "While aiming", "Always" };
+static const char* const kGyroValues[] = { "off", "aim", "always" };
 static const char* const kAimEyeNames[] = { "Automatic", "Left", "Right" };
 static const char* const kAimEyeValues[] = { "auto", "left", "right" };
 static const char* const kMoveDirNames[] = { "Head", "Off-hand controller" };
@@ -4896,6 +5290,11 @@ static const char* const kMarkerNames[] = { "Off", "Off hand", "Both", "Auto" };
 static const char* const kMarkerValues[] = { "off", "off_hand", "both", "auto" };
 static const char* const kBodyNames[] = { "Off", "On" };
 static const char* const kBodyValues[] = { "0", "2" };
+static const char* const kBodyCharacterNames[] = { "Blade", "Jessica", "Elexis", "Viktor" };
+static const char* const kBodyCharacterValues[] = { "blade", "jessica", "elexis", "viktor" };
+static_assert( sizeof( kBodyCharacterValues ) / sizeof( char* ) == kBodyMenuCount, "keep in step" );
+static const char* const kViewNames[] = { "First person", "Third person", "Board" };
+static const char* const kViewValues[] = { "0", "1", "2" };
 static const char* const kBodyShowNames[] = { "Hands", "Hands and forearms", "Arms", "Full body" };
 
 // A slider with nothing live behind it still has to hold its value while it is
@@ -4919,8 +5318,8 @@ static void VRMenuApplyPanel()
 	g_vrMenu.SetSettings( s );
 }
 
-static const MenuItem kVRMenuItems[] = {
-	// ---- Comfort -----------------------------------------------------------
+static MenuItem kVRMenuItems[] = {
+	// ---- Comfort -------------------------------------------------------------
 	{ "Comfort", "Turning", "Snap turning", "controller_snap_turn", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, false, false,
 	  "Turn in steps with the turn stick. Off turns smoothly.",
@@ -4946,24 +5345,20 @@ static const MenuItem kVRMenuItems[] = {
 		  s.movementDirection = v >= 0.5f ? kMoveDirController : kMoveDirHmd;
 		  g_input.SetSettings( s );
 	  } },
+	{ "Comfort", "Moving", "Light push walks", "controller_walk", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "Push the move stick part way to walk and all the way to run. Off always runs.",
+	  MENU_LIVE( g_input, walk ) },
 	{ "Comfort", "Moving", "Move stick deadzone", "controller_move_deadzone", kItemSlider, 0.05f, 0.9f,
 	  "%.2f", nullptr, nullptr, 0, false, true,
 	  "How far the move stick moves before you walk.", MENU_LIVE( g_input, moveDeadzone ) },
-	{ "Comfort", "Vignette", "Comfort vignette", "comfort_vignette", kItemToggle, 0, 1, nullptr,
-	  nullptr, nullptr, 0, false, false,
-	  "Darken the edges of the view while the stick moves you. Walking in the room "
-	  "is left alone.", MENU_LIVE( g_vignette, enabled ) },
-	{ "Comfort", "Vignette", "Vignette strength", "comfort_vignette_strength", kItemSlider, 0, 1,
-	  "%.2f", nullptr, nullptr, 0, false, false, "How far the vignette closes in.",
-	  MENU_LIVE( g_vignette, strength ) },
-	{ "Comfort", "Vignette", "Vignette when turning", "comfort_vignette_on_turn", kItemToggle, 0, 1,
-	  nullptr, nullptr, nullptr, 0, false, false,
-	  "Close the vignette for smooth turning too, not only for moving.",
-	  MENU_LIVE( g_vignette, onTurn ) },
 	{ "Comfort", "Crouching", "Physical crouching", "physical_crouch", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, false, false,
 	  "Crouch in the room to crouch in the game. Recentre while standing.",
 	  MENU_LIVE( g_physicalCrouch, enabled ) },
+	{ "Comfort", "Crouching", "Turn stick down crouches", "turn_stick_crouch", kItemToggle, 0, 1,
+	  nullptr, nullptr, nullptr, 0, false, false, "Hold the turn stick down to crouch.",
+	  MENU_LIVE( g_input, turnStickCrouch ) },
 	{ "Comfort", "Crouching", "Crouch below", "physical_crouch_trigger", kItemSlider, 0.4f, 0.9f,
 	  "%.2f of height", nullptr, nullptr, 0, false, true,
 	  "Crouch once your head is below this share of your standing height.",
@@ -4975,21 +5370,104 @@ static const MenuItem kVRMenuItems[] = {
 			  s.releaseFraction = v + 0.05f;   // or standing up is impossible
 		  g_physicalCrouch.SetSettings( s );
 	  } },
-	{ "Comfort", "Crouching", "Turn stick down crouches", "turn_stick_crouch", kItemToggle, 0, 1,
-	  nullptr, nullptr, nullptr, 0, false, false, "Hold the turn stick down to crouch.",
-	  MENU_LIVE( g_input, turnStickCrouch ) },
+	{ "Comfort", "Vignette", "Comfort vignette", "comfort_vignette", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "Darken the edges of the view while the stick moves you. Walking in the room "
+	  "is left alone.", MENU_LIVE( g_vignette, enabled ) },
+	{ "Comfort", "Vignette", "Vignette strength", "comfort_vignette_strength", kItemSlider, 0, 1,
+	  "%.2f", nullptr, nullptr, 0, false, false, "How far the vignette closes in.",
+	  MENU_LIVE( g_vignette, strength ) },
+	{ "Comfort", "Vignette", "Vignette when turning", "comfort_vignette_on_turn", kItemToggle, 0, 1,
+	  nullptr, nullptr, nullptr, 0, false, true,
+	  "Close the vignette for smooth turning too, not only for moving.",
+	  MENU_LIVE( g_vignette, onTurn ) },
+	{ "Comfort", "Head", "Positional tracking", "positional_tracking", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, true, "Lean and walk in the room. Off: rotation only.",
+	  []() -> float { return g_camera.PositionalTracking() ? 1.0f : 0.0f; },
+	  []( float v ) { g_camera.SetPositionalTracking( v >= 0.5f ); } },
+	{ "Comfort", "Head", "Head roll", "apply_roll", kItemToggle, 0, 1, nullptr, nullptr, nullptr, 0,
+	  false, true, "Tilt the view when you tilt your head.",
+	  []() -> float { return g_camera.ApplyRoll() ? 1.0f : 0.0f; },
+	  []( float v ) { g_camera.SetApplyRoll( v >= 0.5f ); } },
 
-	// ---- Controls ----------------------------------------------------------
+	// ---- Controls ------------------------------------------------------------
+	{ "Controls", "Hands", "Play with", "input_device", kItemChoice, 0, 0, nullptr,
+	  kInputDeviceNames, kInputDeviceValues, 3, false, false,
+	  "Automatic follows whichever you used last: motion controllers, or a gamepad (Xbox or PS4).",
+	  MENU_LIVE( Pad(), device ) },
 	{ "Controls", "Hands", "Left handed", "left_handed", kItemToggle, 0, 1, nullptr, nullptr,
 	  nullptr, 0, true, false, "Hold the gun in your left hand. Every control mirrors.",
 	  MENU_CFG( "left_handed", 0.0f ) },
 	{ "Controls", "Hands", "Swap thumbsticks", "swap_thumbsticks", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, true, false, "Move with the gun hand's stick, turn with the other.",
 	  MENU_CFG( "swap_thumbsticks", 0.0f ) },
-	{ "Controls", "Gamepad", "Play with", "input_device", kItemChoice, 0, 0, nullptr,
-	  kInputDeviceNames, kInputDeviceValues, 3, false, false,
-	  "Automatic follows whichever you used last: motion controllers, or an Xbox-style gamepad.",
-	  MENU_LIVE( Pad(), device ) },
+	{ "Controls", "Buttons", "Weapon wheel", "weapon_wheel", kItemToggle, 0, 1, nullptr, nullptr,
+	  nullptr, 0, false, false,
+	  "Hold the off hand's upper button for the weapon wheel; point at a gun and let go.",
+	  []() -> float { return g_weaponWheel.Enabled() ? 1.0f : 0.0f; },
+	  []( float v ) { g_weaponWheel.SetEnabled( v >= 0.5f ); } },
+	{ "Controls", "Buttons", "Turn stick up zooms", "turn_stick_zoom", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false, "Hold the turn stick up to zoom.",
+	  MENU_LIVE( g_input, turnStickZoom ) },
+	{ "Controls", "Buttons", "Grip grenade delay", "grip_grenade_delay", kItemSlider, 0.1f, 1.0f,
+	  "%.2f s", nullptr, nullptr, 0, false, true,
+	  "How long the gun hand's grip is held alone before a grenade comes out. "
+	  "Squeeze the trigger inside it for alt fire instead.",
+	  MENU_LIVE( g_input, gripGrenadeDelay ) },
+	{ "Controls", "Buttons", "Double-click time", "menu_double_click_ms", kItemInt, 200, 800,
+	  "%d ms", nullptr, nullptr, 0, false, true,
+	  "How quickly two clicks must follow each other: the stick clicks and the "
+	  "off-hand grip's police radio.", MENU_LIVE( g_input, menuDoubleClickMs ) },
+	{ "Controls", "Buttons", "Use hold time", "use_hold_ms", kItemInt, 100, 1000, "%d ms", nullptr,
+	  nullptr, 0, false, true,
+	  "Held longer than this, the grip is one long use (chargers) instead of a tap.",
+	  MENU_LIVE( g_input, useHoldMs ) },
+	{ "Controls", "Buttons", "Easy ladders", "ladder_help", kItemToggle, 0, 1, nullptr, nullptr,
+	  nullptr, 0, false, false,
+	  "Walk into a ladder to take it, wherever the gun points; then the stick is up and down. "
+	  "Jump lets go. Off: the game's own way.",
+	  []() -> float { return Climbing().enabled ? 1.0f : 0.0f; },
+	  []( float v ) { Climbing().enabled = v >= 0.5f; } },
+	{ "Controls", "Gestures", "Melee by swinging", "melee_gesture", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false, "Swing the gun hand down to hit.",
+	  MENU_LIVE( g_melee, enabled ) },
+	{ "Controls", "Gestures", "Melee swing speed", "melee_min_speed", kItemSlider, 20, 150,
+	  "%.0f u/s", nullptr, nullptr, 0, false, true,
+	  "How fast a swing must be to count. Lower catches gentler swings.",
+	  MENU_LIVE( g_melee, minSpeed ) },
+	{ "Controls", "Picking up", "Carry in the hand", "grab_in_hand", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "What you pick up comes to the off hand and turns with it. Off: the game's own way, "
+	  "floating in front of you.", MENU_LIVE( Grab(), enabled ) },
+	{ "Controls", "Picking up", "Glow", "grab_glow", kItemSlider, 0, 1, "%.2f", nullptr, nullptr, 0,
+	  false, false, "How bright the golden sweep across the thing you would pick up is. 0 turns it off.",
+	  MENU_LIVE( Grab(), glow ) },
+	{ "Controls", "Picking up", "Hold the grip to carry", "grab_hold", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "Letting go of the grip drops or throws. Off: grip once to take, again to let go.",
+	  MENU_LIVE( Grab(), hold ) },
+	{ "Controls", "Picking up", "Pull to bring closer", "grab_pull", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, true,
+	  "Things out of reach need the grip and a flick of the wrist or a pull back. Off: the grip "
+	  "alone brings them.",
+	  MENU_LIVE( Grab(), pull ) },
+	{ "Controls", "Picking up", "Pointing angle", "grab_point_pitch", kItemSlider, -20, 70, "%.0f deg",
+	  nullptr, nullptr, 0, false, true,
+	  "Where the off hand points, palm down, for picking up and for Use: degrees below the line "
+	  "of its fingers.",
+	  MENU_GLOBAL( g_grabPitch ) },
+	{ "Controls", "Picking up", "Reach", "grab_reach", kItemSlider, 20, 400, "%.0f units", nullptr,
+	  nullptr, 0, false, true, "How far away something can be pulled from. 40 units is a metre.",
+	  MENU_LIVE( Grab(), reach ) },
+	{ "Controls", "Picking up", "Aim help", "grab_aim_help", kItemSlider, 1, 30, "%.0f deg", nullptr,
+	  nullptr, 0, false, true, "How far off the hand may point and still find something.",
+	  MENU_LIVE( Grab(), aimHelp ) },
+	{ "Controls", "Vibration", "Vibration", "haptics", kItemToggle, 0, 1, nullptr, nullptr, nullptr,
+	  0, false, false, "Controller vibration for shots, damage and feedback.",
+	  MENU_LIVE( g_haptics, enabled ) },
+	{ "Controls", "Vibration", "Vibration strength", "haptics_strength", kItemSlider, 0, 1, "%.2f",
+	  nullptr, nullptr, 0, false, false, "How strong every vibration is.",
+	  MENU_LIVE( g_haptics, strength ) },
 	{ "Controls", "Gamepad", "Crouch toggle", "gamepad_crouch_toggle", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, false, false, "Press once to crouch and again to stand. Off: hold it.",
 	  MENU_LIVE( Pad(), crouchToggle ) },
@@ -5001,50 +5479,47 @@ static const MenuItem kVRMenuItems[] = {
 	  kAimEyeNames, kAimEyeValues, 3, false, false,
 	  "The eye the sights are held up to. Automatic: the same side as your gun hand.",
 	  MENU_LIVE( Pad(), aimEye ) },
+	{ "Controls", "Gamepad", "Gyro aiming", "gamepad_gyro", kItemChoice, 0, 0, nullptr,
+	  kGyroNames, kGyroValues, 3, false, false,
+	  "PS4 controller: tilt and turn the pad to move the gun off where you look. Click the "
+	  "touchpad to centre it.",
+	  MENU_LIVE( Pad(), gyro ) },
+	{ "Controls", "Gamepad", "Gyro speed", "gamepad_gyro_speed", kItemSlider, 0.2f, 5, "%.1fx",
+	  nullptr, nullptr, 0, false, false, "How far the gun turns for each degree the pad does.",
+	  MENU_LIVE( Pad(), gyroSpeed ) },
+	{ "Controls", "Gamepad", "Gyro range", "gamepad_gyro_range", kItemSlider, 5, 90, "%.0f deg",
+	  nullptr, nullptr, 0, false, false, "The furthest the gyro takes the gun from where you look.",
+	  MENU_LIVE( Pad(), gyroRange ) },
+	{ "Controls", "Gamepad", "Gyro moves the hand", "gamepad_gyro_move", kItemSlider, 0, 1, "%.2f",
+	  nullptr, nullptr, 0, false, false,
+	  "How much the gun swings to the side, up and down as the pad turns, like an arm. 0: it only turns.",
+	  MENU_LIVE( Pad(), gyroMove ) },
 	{ "Controls", "Gamepad", "Gamepad vibration", "gamepad_rumble", kItemSlider, 0, 1, "%.2f",
 	  nullptr, nullptr, 0, false, false, "How strongly the pad shakes. 0 turns it off.",
 	  MENU_LIVE( Pad(), rumble ) },
-	{ "Controls", "Buttons", "Turn stick up zooms", "turn_stick_zoom", kItemToggle, 0, 1, nullptr,
-	  nullptr, nullptr, 0, false, false, "Hold the turn stick up to zoom.",
-	  MENU_LIVE( g_input, turnStickZoom ) },
-	{ "Controls", "Buttons", "Grip grenade delay", "grip_grenade_delay", kItemSlider, 0.1f, 1.0f,
-	  "%.2f s", nullptr, nullptr, 0, false, false,
-	  "How long the gun hand's grip is held alone before a grenade comes out. "
-	  "Squeeze the trigger inside it for alt fire instead.",
-	  MENU_LIVE( g_input, gripGrenadeDelay ) },
-	{ "Controls", "Buttons", "Weapon wheel", "weapon_wheel", kItemToggle, 0, 1, nullptr, nullptr,
-	  nullptr, 0, false, false,
-	  "Hold the off hand's upper button for the weapon wheel; point at a gun and let go.",
-	  []() -> float { return g_weaponWheel.Enabled() ? 1.0f : 0.0f; },
-	  []( float v ) { g_weaponWheel.SetEnabled( v >= 0.5f ); } },
-	{ "Controls", "Buttons", "Double-click time", "menu_double_click_ms", kItemInt, 200, 800,
-	  "%d ms", nullptr, nullptr, 0, false, false,
-	  "How quickly two clicks must follow each other: the stick clicks and the "
-	  "off-hand grip's police radio.", MENU_LIVE( g_input, menuDoubleClickMs ) },
-	{ "Controls", "Buttons", "Use hold time", "use_hold_ms", kItemInt, 100, 1000, "%d ms", nullptr,
-	  nullptr, 0, false, true,
-	  "Held longer than this, the grip is one long use (chargers) instead of a tap.",
-	  MENU_LIVE( g_input, useHoldMs ) },
-	{ "Controls", "Gestures", "Melee by swinging", "melee_gesture", kItemToggle, 0, 1, nullptr,
-	  nullptr, nullptr, 0, false, false, "Swing the gun hand down to hit.",
-	  MENU_LIVE( g_melee, enabled ) },
-	{ "Controls", "Gestures", "Melee swing speed", "melee_min_speed", kItemSlider, 20, 150,
-	  "%.0f u/s", nullptr, nullptr, 0, false, true,
-	  "How fast a swing must be to count. Lower catches gentler swings.",
-	  MENU_LIVE( g_melee, minSpeed ) },
-	{ "Controls", "Gestures", "Holsters on the body", "holster_zones", kItemToggle, 0, 1, nullptr,
-	  nullptr, nullptr, 0, false, false,
-	  "Grip the gun hand at your hip or shoulders to draw a weapon.",
-	  MENU_LIVE( g_holsters, enabled ) },
-	{ "Controls", "Vibration", "Vibration", "haptics", kItemToggle, 0, 1, nullptr, nullptr, nullptr,
-	  0, false, false, "Controller vibration for shots, damage and feedback.",
-	  MENU_LIVE( g_haptics, enabled ) },
-	{ "Controls", "Vibration", "Vibration strength", "haptics_strength", kItemSlider, 0, 1, "%.2f",
-	  nullptr, nullptr, 0, false, false, "How strong every vibration is.",
-	  MENU_LIVE( g_haptics, strength ) },
 
-	// ---- Weapons -----------------------------------------------------------
- 	{ "Weapons", "Sights", "Assault rifle scope", "scope", kItemToggle, 0, 1, nullptr, nullptr,
+	// ---- Weapons -------------------------------------------------------------
+	{ "Weapons", "Aiming", "Laser dot", "laser_dot", kItemToggle, 0, 1, nullptr, nullptr, nullptr,
+	  0, false, false, "A dot where the gun points.",
+	  []() -> float { return g_laserDot.Settings().enabled ? 1.0f : 0.0f; },
+	  []( float v ) {
+		  LaserDotSettings s = g_laserDot.Settings();
+		  s.enabled = v >= 0.5f;
+		  g_laserDot.SetSettings( s );
+		  if ( s.enabled )   // bound at start only if it was on then
+			  g_laserDot.BindTrace( GetInterface( "engine.dll", "EngineTraceClient003" ) );
+	  } },
+	{ "Weapons", "Aiming", "Hide the crosshair", "hide_crosshair_when_aiming", kItemToggle, 0, 1,
+	  nullptr, nullptr, nullptr, 0, false, false,
+	  "Hide the game's screen crosshair: in VR the gun is the crosshair.",
+	  MENU_GLOBAL( g_hideCrosshairWhenAiming ) },
+	{ "Weapons", "Aiming", "Laser dot size", "laser_dot_size", kItemSlider, 0.3f, 4, "%.1f", nullptr,
+	  nullptr, 0, false, true, "How big the dot is.", MENU_LIVE( g_laserDot, size ) },
+	{ "Weapons", "Aiming", "Recoil compensation", "recoil_compensation", kItemSlider, 0, 1, "%.2f",
+	  nullptr, nullptr, 0, false, true,
+	  "How much of the game's recoil kick is taken back out of the view.",
+	  MENU_GLOBAL( g_recoilCompensation ) },
+	{ "Weapons", "Sights", "Assault rifle scope", "scope", kItemToggle, 0, 1, nullptr, nullptr,
 	  nullptr, 0, false, false,
 	  "The rifle's scope shows a magnified view when you look into it. Costs an extra "
 	  "render only while your eye is behind the scope.", MENU_LIVE( g_scope, enabled ) },
@@ -5056,11 +5531,38 @@ static const MenuItem kVRMenuItems[] = {
 	  "A red dot in the scattergun's ring sight, showing where the shot goes. Look down "
 	  "the sight to see it.", MENU_LIVE( g_redDot, enabled ) },
 	{ "Weapons", "Sights", "Red dot size", "red_dot_size", kItemSlider, 0.08f, 0.8f, "%.2f deg",
-	  nullptr, nullptr, 0, false, false, "How big the dot looks.",
+	  nullptr, nullptr, 0, false, true, "How big the dot looks.",
 	  MENU_LIVE( g_redDot, size ) },
 	{ "Weapons", "Sights", "Red dot brightness", "red_dot_brightness", kItemSlider, 0.2f, 1.0f,
 	  "%.2f", nullptr, nullptr, 0, false, true, "Dimmer for dark levels.",
 	  MENU_LIVE( g_redDot, brightness ) },
+	{ "Weapons", "Two hands", "Two-handed aiming", "two_handed", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "Bring the off hand to the foregrip and the gun aims along the line between "
+	  "your hands.", MENU_LIVE( g_twoHanded, enabled ) },
+	{ "Weapons", "Two hands", "Three-point aiming", "three_point_aim", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "Scattergun and assault rifle: held two-handed, bring the gun hand back to your "
+	  "shoulder and the gun aims from the shoulder to your front hand, like a stock in "
+	  "the shoulder -- much steadier.", MENU_LIVE( g_twoHanded, shoulderStock ) },
+	{ "Weapons", "Two hands", "Take the foregrip", "two_handed_mode", kItemChoice, 0, 0, nullptr,
+	  kTwoHandNames, kTwoHandValues, 3, false, false,
+	  "Automatic: by reaching for it. Toggle: the off-hand grip takes and lets go. "
+	  "Hold: while the grip is held.", MENU_LIVE( g_twoHanded, mode ) },
+	{ "Weapons", "Two hands", "Foregrip reach", "two_handed_radius", kItemSlider, 3, 15, "%.1f u",
+	  nullptr, nullptr, 0, false, true, "How close the off hand must come to take the foregrip.",
+	  MENU_LIVE( g_twoHanded, radius ) },
+	{ "Weapons", "Two hands", "Shoulder reach", "three_point_reach", kItemSlider, 6, 30, "%.0f u",
+	  nullptr, nullptr, 0, false, true,
+	  "How close the gun hand must be to the shoulder for the stock to take over fully.",
+	  MENU_LIVE( g_twoHanded, stockReach ) },
+	{ "Weapons", "Two hands", "Stock shoulder out", "three_point_shoulder_out", kItemSlider, 0, 12,
+	  "%.1f u", nullptr, nullptr, 0, false, true,
+	  "Where the stock sits: how far to the gun side of your eyes.",
+	  MENU_LIVE( g_twoHanded, stockOut ) },
+	{ "Weapons", "Two hands", "Stock shoulder down", "three_point_shoulder_down", kItemSlider, 0, 16,
+	  "%.1f u", nullptr, nullptr, 0, false, true,
+	  "Where the stock sits: how far below your eyes.", MENU_LIVE( g_twoHanded, stockDown ) },
 	{ "Weapons", "Reloading", "Manual reloading", "manual_reload", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, false, false,
 	  "Reload drops the magazine; take a new one from the hip and push it in. Off "
@@ -5083,82 +5585,38 @@ static const MenuItem kVRMenuItems[] = {
 		  g_input.SetSettings( is );
 	  } },
 	{ "Weapons", "Grenades", "Toss needed", "grenade_toss_speed", kItemSlider, 20, 200,
-	  "%.0f u/s", nullptr, nullptr, 0, false, false,
+	  "%.0f u/s", nullptr, nullptr, 0, false, true,
 	  "How fast the hand must be moving when you let go for the grenade to be thrown. Slower "
 	  "puts it back on the belt.", MENU_LIVE( g_grenadeBelt, tossSpeed ) },
 	{ "Weapons", "Grenades", "Throw follows your hand (left/right)", "grenade_hand_aim", kItemSlider,
-	  0, 1, "%.2f", nullptr, nullptr, 0, false, false,
+	  0, 1, "%.2f", nullptr, nullptr, 0, false, true,
 	  "0 = the throw goes exactly where you look. Higher turns it towards the way your hand "
 	  "swung.", MENU_LIVE( g_grenadeBelt, handYaw ) },
 	{ "Weapons", "Grenades", "Throw follows your hand (up/down)", "grenade_hand_pitch", kItemSlider,
-	  0, 1, "%.2f", nullptr, nullptr, 0, false, false,
+	  0, 1, "%.2f", nullptr, nullptr, 0, false, true,
 	  "How much an upward swing lobs the grenade higher, or a flat swing throws it flatter.",
 	  MENU_LIVE( g_grenadeBelt, handPitch ) },
-	{ "Weapons", "Two hands", "Two-handed aiming", "two_handed", kItemToggle, 0, 1, nullptr,
+	{ "Weapons", "Holsters", "Holsters on the body", "holster_zones", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, false, false,
-	  "Bring the off hand to the foregrip and the gun aims along the line between "
-	  "your hands.", MENU_LIVE( g_twoHanded, enabled ) },
-	{ "Weapons", "Two hands", "Three-point aiming", "three_point_aim", kItemToggle, 0, 1, nullptr,
-	  nullptr, nullptr, 0, false, false,
-	  "Scattergun and assault rifle: held two-handed, bring the gun hand back to your "
-	  "shoulder and the gun aims from the shoulder to your front hand, like a stock in "
-	  "the shoulder -- much steadier.", MENU_LIVE( g_twoHanded, shoulderStock ) },
-	{ "Weapons", "Two hands", "Shoulder reach", "three_point_reach", kItemSlider, 6, 30, "%.0f u",
-	  nullptr, nullptr, 0, false, false,
-	  "How close the gun hand must be to the shoulder for the stock to take over fully.",
-	  MENU_LIVE( g_twoHanded, stockReach ) },
-	{ "Weapons", "Two hands", "Stock shoulder out", "three_point_shoulder_out", kItemSlider, 0, 12,
-	  "%.1f u", nullptr, nullptr, 0, false, true,
-	  "Where the stock sits: how far to the gun side of your eyes.",
-	  MENU_LIVE( g_twoHanded, stockOut ) },
-	{ "Weapons", "Two hands", "Stock shoulder down", "three_point_shoulder_down", kItemSlider, 0, 16,
-	  "%.1f u", nullptr, nullptr, 0, false, true,
-	  "Where the stock sits: how far below your eyes.", MENU_LIVE( g_twoHanded, stockDown ) },
-	{ "Weapons", "Two hands", "Take the foregrip", "two_handed_mode", kItemChoice, 0, 0, nullptr,
-	  kTwoHandNames, kTwoHandValues, 3, false, false,
-	  "Automatic: by reaching for it. Toggle: the off-hand grip takes and lets go. "
-	  "Hold: while the grip is held.", MENU_LIVE( g_twoHanded, mode ) },
-	{ "Weapons", "Two hands", "Foregrip reach", "two_handed_radius", kItemSlider, 3, 15, "%.1f u",
-	  nullptr, nullptr, 0, false, true, "How close the off hand must come to take the foregrip.",
-	  MENU_LIVE( g_twoHanded, radius ) },
-	{ "Weapons", "Aiming", "Laser dot", "laser_dot", kItemToggle, 0, 1, nullptr, nullptr, nullptr,
-	  0, false, false, "A dot where the gun points.",
-	  []() -> float { return g_laserDot.Settings().enabled ? 1.0f : 0.0f; },
-	  []( float v ) {
-		  LaserDotSettings s = g_laserDot.Settings();
-		  s.enabled = v >= 0.5f;
-		  g_laserDot.SetSettings( s );
-		  if ( s.enabled )   // bound at start only if it was on then
-			  g_laserDot.BindTrace( GetInterface( "engine.dll", "EngineTraceClient003" ) );
-	  } },
-	{ "Weapons", "Aiming", "Laser dot size", "laser_dot_size", kItemSlider, 0.3f, 4, "%.1f", nullptr,
-	  nullptr, 0, false, false, "How big the dot is.", MENU_LIVE( g_laserDot, size ) },
-	{ "Weapons", "Aiming", "Hide the crosshair", "hide_crosshair_when_aiming", kItemToggle, 0, 1,
-	  nullptr, nullptr, nullptr, 0, false, false,
-	  "Hide the game's screen crosshair: in VR the gun is the crosshair.",
-	  MENU_GLOBAL( g_hideCrosshairWhenAiming ) },
-	{ "Weapons", "Aiming", "Recoil compensation", "recoil_compensation", kItemSlider, 0, 1, "%.2f",
-	  nullptr, nullptr, 0, false, true,
-	  "How much of the game's recoil kick is taken back out of the view.",
-	  MENU_GLOBAL( g_recoilCompensation ) },
-
-
-	// ---- Holsters ----------------------------------------------------------
-	// Boxes relative to your head; the boxes show while this page is open.
-	{ "Holsters", "Holsters", "Always show the zones", "zone_boxes_visible", kItemToggle, 0, 1,
-	  nullptr, nullptr, nullptr, 0, false, false,
-	  "Draw the holster boxes all the time, not only while this page is open.",
-	  MENU_GLOBAL( g_zoneBoxesCfg ) },
-	{ "Holsters", "Holsters", "Pistol on the hip", "holster_show_pistol", kItemToggle, 0, 1, nullptr,
+	  "Grip the gun hand at your hip or shoulders to draw a weapon.",
+	  MENU_LIVE( g_holsters, enabled ) },
+	{ "Weapons", "Holsters", "Pistol on the hip", "holster_show_pistol", kItemToggle, 0, 1, nullptr,
 	  nullptr, nullptr, 0, false, false,
 	  "Show the pistol in its hip holster while another weapon is in hand (VR hands only).",
 	  MENU_GLOBAL( g_holsterShowPistol ) },
+	{ "Weapons", "Holsters", "Always show the zones", "zone_boxes_visible", kItemToggle, 0, 1,
+	  nullptr, nullptr, nullptr, 0, false, false,
+	  "Draw the holster boxes all the time, not only while this page is open.",
+	  MENU_GLOBAL( g_zoneBoxesCfg ) },
+
+	// ---- Holsters ------------------------------------------------------------
+	// Boxes relative to your head; the boxes show while this page is open.
 	{ "Holsters", "Pistol holster (hip)", "Forward", "zone_holster_hip_forward", kItemSlider, -40, 40, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Pistol holster: Forward (+) or behind (-) your head.", MENU_ZONE( kZoneHolsterHip, forward ) },
+	  nullptr, nullptr, 0, false, true, "Pistol holster: Forward (+) or behind (-) your head.", MENU_ZONE( kZoneHolsterHip, forward ) },
 	{ "Holsters", "Pistol holster (hip)", "Right", "zone_holster_hip_lateral", kItemSlider, -50, 50, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Pistol holster: To your right (+) or left (-).", MENU_ZONE( kZoneHolsterHip, lateral ) },
+	  nullptr, nullptr, 0, false, true, "Pistol holster: To your right (+) or left (-).", MENU_ZONE( kZoneHolsterHip, lateral ) },
 	{ "Holsters", "Pistol holster (hip)", "Height", "zone_holster_hip_up", kItemSlider, -70, 10, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Pistol holster: Below your head (negative).", MENU_ZONE( kZoneHolsterHip, up ) },
+	  nullptr, nullptr, 0, false, true, "Pistol holster: Below your head (negative).", MENU_ZONE( kZoneHolsterHip, up ) },
 	{ "Holsters", "Pistol holster (hip)", "Depth", "zone_holster_hip_size_forward", kItemSlider, 4, 70, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Pistol holster: How deep the box is, front to back.", MENU_ZONE( kZoneHolsterHip, sizeForward ) },
 	{ "Holsters", "Pistol holster (hip)", "Width", "zone_holster_hip_size_lateral", kItemSlider, 4, 70, "%.0f u",
@@ -5166,11 +5624,11 @@ static const MenuItem kVRMenuItems[] = {
 	{ "Holsters", "Pistol holster (hip)", "Box height", "zone_holster_hip_size_up", kItemSlider, 4, 70, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Pistol holster: How tall the box is.", MENU_ZONE( kZoneHolsterHip, sizeUp ) },
 	{ "Holsters", "Left shoulder (rifle)", "Forward", "zone_holster_left_forward", kItemSlider, -40, 40, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Left shoulder holster: Forward (+) or behind (-) your head.", MENU_ZONE( kZoneHolsterLeft, forward ) },
+	  nullptr, nullptr, 0, false, true, "Left shoulder holster: Forward (+) or behind (-) your head.", MENU_ZONE( kZoneHolsterLeft, forward ) },
 	{ "Holsters", "Left shoulder (rifle)", "Right", "zone_holster_left_lateral", kItemSlider, -50, 50, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Left shoulder holster: To your right (+) or left (-).", MENU_ZONE( kZoneHolsterLeft, lateral ) },
+	  nullptr, nullptr, 0, false, true, "Left shoulder holster: To your right (+) or left (-).", MENU_ZONE( kZoneHolsterLeft, lateral ) },
 	{ "Holsters", "Left shoulder (rifle)", "Height", "zone_holster_left_up", kItemSlider, -70, 10, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Left shoulder holster: Below your head (negative).", MENU_ZONE( kZoneHolsterLeft, up ) },
+	  nullptr, nullptr, 0, false, true, "Left shoulder holster: Below your head (negative).", MENU_ZONE( kZoneHolsterLeft, up ) },
 	{ "Holsters", "Left shoulder (rifle)", "Depth", "zone_holster_left_size_forward", kItemSlider, 4, 70, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Left shoulder holster: How deep the box is, front to back.", MENU_ZONE( kZoneHolsterLeft, sizeForward ) },
 	{ "Holsters", "Left shoulder (rifle)", "Width", "zone_holster_left_size_lateral", kItemSlider, 4, 70, "%.0f u",
@@ -5178,11 +5636,11 @@ static const MenuItem kVRMenuItems[] = {
 	{ "Holsters", "Left shoulder (rifle)", "Box height", "zone_holster_left_size_up", kItemSlider, 4, 70, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Left shoulder holster: How tall the box is.", MENU_ZONE( kZoneHolsterLeft, sizeUp ) },
 	{ "Holsters", "Right shoulder (shotgun)", "Forward", "zone_holster_right_forward", kItemSlider, -40, 40, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Right shoulder holster: Forward (+) or behind (-) your head.", MENU_ZONE( kZoneHolsterRight, forward ) },
+	  nullptr, nullptr, 0, false, true, "Right shoulder holster: Forward (+) or behind (-) your head.", MENU_ZONE( kZoneHolsterRight, forward ) },
 	{ "Holsters", "Right shoulder (shotgun)", "Right", "zone_holster_right_lateral", kItemSlider, -50, 50, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Right shoulder holster: To your right (+) or left (-).", MENU_ZONE( kZoneHolsterRight, lateral ) },
+	  nullptr, nullptr, 0, false, true, "Right shoulder holster: To your right (+) or left (-).", MENU_ZONE( kZoneHolsterRight, lateral ) },
 	{ "Holsters", "Right shoulder (shotgun)", "Height", "zone_holster_right_up", kItemSlider, -70, 10, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Right shoulder holster: Below your head (negative).", MENU_ZONE( kZoneHolsterRight, up ) },
+	  nullptr, nullptr, 0, false, true, "Right shoulder holster: Below your head (negative).", MENU_ZONE( kZoneHolsterRight, up ) },
 	{ "Holsters", "Right shoulder (shotgun)", "Depth", "zone_holster_right_size_forward", kItemSlider, 4, 70, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Right shoulder holster: How deep the box is, front to back.", MENU_ZONE( kZoneHolsterRight, sizeForward ) },
 	{ "Holsters", "Right shoulder (shotgun)", "Width", "zone_holster_right_size_lateral", kItemSlider, 4, 70, "%.0f u",
@@ -5190,34 +5648,34 @@ static const MenuItem kVRMenuItems[] = {
 	{ "Holsters", "Right shoulder (shotgun)", "Box height", "zone_holster_right_size_up", kItemSlider, 4, 70, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Right shoulder holster: How tall the box is.", MENU_ZONE( kZoneHolsterRight, sizeUp ) },
 	{ "Holsters", "Grenade belt (off hand)", "Up / down", "grenade_belt_up", kItemSlider, -50, 0,
-	  "%.0f u", nullptr, nullptr, 0, false, false, "How far below your eyes the grenades hang.",
+	  "%.0f u", nullptr, nullptr, 0, false, true, "How far below your eyes the grenades hang.",
 	  MENU_LIVE( g_grenadeBelt, up ) },
 	{ "Holsters", "Grenade belt (off hand)", "Left / right", "grenade_belt_side", kItemSlider,
-	  -20, 25, "%.0f u", nullptr, nullptr, 0, false, false,
+	  -20, 25, "%.0f u", nullptr, nullptr, 0, false, true,
 	  "How far to the off-hand side of your middle the row sits (negative = the gun side).",
 	  MENU_LIVE( g_grenadeBelt, side ) },
 	{ "Holsters", "Grenade belt (off hand)", "Forward / back", "grenade_belt_forward", kItemSlider,
-	  -15, 15, "%.0f u", nullptr, nullptr, 0, false, false, "How far in front of you the row sits.",
+	  -15, 15, "%.0f u", nullptr, nullptr, 0, false, true, "How far in front of you the row sits.",
 	  MENU_LIVE( g_grenadeBelt, forward ) },
 	{ "Holsters", "Grenade belt (off hand)", "Rotation", "grenade_belt_rotation", kItemSlider,
-	  -90, 135, "%.0f deg", nullptr, nullptr, 0, false, false,
+	  -90, 135, "%.0f deg", nullptr, nullptr, 0, false, true,
 	  "Which way the row faces: 0 = straight ahead, 90 = out to the off-hand side.",
 	  MENU_LIVE( g_grenadeBelt, rotation ) },
 	{ "Holsters", "Grenade belt (off hand)", "Curve", "grenade_belt_curve", kItemSlider,
-	  0, 30, "%.0f deg", nullptr, nullptr, 0, false, false,
+	  0, 30, "%.0f deg", nullptr, nullptr, 0, false, true,
 	  "How much the row bends round your waist: 0 = straight.",
 	  MENU_LIVE( g_grenadeBelt, curve ) },
 	{ "Holsters", "Grenade belt (off hand)", "Grab distance", "grenade_grab_radius", kItemSlider,
 	  2, 12, "%.1f u", nullptr, nullptr, 0, false, true,
 	  "How close the hand must be to a grenade to take it.", MENU_LIVE( g_grenadeBelt, grabRadius ) },
 	{ "Holsters", "Magazine pouch (off hand)", "Forward", "manual_reload_pouch_forward", kItemSlider, -40, 40, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Where the off hand takes a new magazine: Forward (+) or behind (-) your head.",
+	  nullptr, nullptr, 0, false, true, "Where the off hand takes a new magazine: Forward (+) or behind (-) your head.",
 	  MENU_LIVE( g_manualReload, pouch.forward ) },
 	{ "Holsters", "Magazine pouch (off hand)", "Out to the side", "manual_reload_pouch_side", kItemSlider, -30, 50, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Where the off hand takes a new magazine: Out from the middle toward the off hand (+).",
+	  nullptr, nullptr, 0, false, true, "Where the off hand takes a new magazine: Out from the middle toward the off hand (+).",
 	  MENU_LIVE( g_manualReload, pouch.lateral ) },
 	{ "Holsters", "Magazine pouch (off hand)", "Height", "manual_reload_pouch_up", kItemSlider, -70, 10, "%.0f u",
-	  nullptr, nullptr, 0, false, false, "Where the off hand takes a new magazine: Below your head (negative).",
+	  nullptr, nullptr, 0, false, true, "Where the off hand takes a new magazine: Below your head (negative).",
 	  MENU_LIVE( g_manualReload, pouch.up ) },
 	{ "Holsters", "Magazine pouch (off hand)", "Depth", "manual_reload_pouch_size_forward", kItemSlider, 4, 60, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Where the off hand takes a new magazine: How deep the grab box is.",
@@ -5228,44 +5686,39 @@ static const MenuItem kVRMenuItems[] = {
 	{ "Holsters", "Magazine pouch (off hand)", "Box height", "manual_reload_pouch_size_up", kItemSlider, 4, 60, "%.0f u",
 	  nullptr, nullptr, 0, false, true, "Where the off hand takes a new magazine: How tall the grab box is.",
 	  MENU_LIVE( g_manualReload, pouch.sizeUp ) },
-	// ---- Body --------------------------------------------------------------
+
+	// ---- Body ----------------------------------------------------------------
 	{ "Body", "Body", "VR body", "body_proof", kItemChoice, 0, 0, nullptr, kBodyNames, kBodyValues, 2,
 	  true, false,
 	  "Blade's hands and arms on your controllers. Switching it on or off changes how "
 	  "the game's own arms are drawn, so it takes a restart; what shows (below) does not.",
 	  []() -> float { return g_config.GetInt( "body_proof", 2 ) > 0 ? 1.0f : 0.0f; }, nullptr },
+	{ "Body", "Body", "Play as", "body_character", kItemChoice, 0, 0, nullptr, kBodyCharacterNames,
+	  kBodyCharacterValues, kBodyMenuCount, false, false,
+	  "Whose hands and body you have. Only your own body changes: the story and the voices "
+	  "stay Blade's.",
+	  []() -> float { return (float)( g_bodyCharacter == kBodyElexis2 ? kBodyElexis : g_bodyCharacter ); },
+	  []( float v ) { SetBodyCharacter( (int)( v + 0.5f ) ); }, &AgainBodyCharacter },
 	{ "Body", "Body", "Shown", "body_show", kItemChoice, 0, 0, nullptr, kBodyShowNames,
 	  kBodyShowValues, 4, false, false,
 	  "How much of Blade you see: hands only, hands and forearms, arms up to the "
 	  "shoulders, or the whole body under you (the head is never drawn).",
-	  []() -> float { return (float)Body().renderable.Show(); },
+	  []() -> float { return (float)Body().renderable.ShowSetting(); },
 	  []( float v ) { Body().renderable.SetShow( (int)( v + 0.5f ) ); } },
-	{ "Body", "Body turning", "Body follows head turns", "body_yaw_tracking", kItemToggle, 0, 1,
-	  nullptr, nullptr, nullptr, 0, false, false,
-	  "Your body faces its own way and only turns when your head turns far, or stays "
-	  "turned. The holsters, magazine pouch and shoulders go with the body, not the "
-	  "head. Off: they turn with the head, as before.",
-	  MENU_LIVE( g_bodyYaw, enabled ) },
-	{ "Body", "Body turning", "Head twist before the body turns", "body_twist_max", kItemSlider,
-	  10, 90, "%.0f deg", nullptr, nullptr, 0, false, false,
-	  "How far you can look to the side before your body is dragged round with your head.",
-	  MENU_LIVE( g_bodyYaw, maxTwist ) },
-	{ "Body", "Body turning", "Body settles in", "body_turn_seconds", kItemSlider, 0.2f, 5,
-	  "%.1f s", nullptr, nullptr, 0, false, false,
-	  "How long the body takes to come round to where you are facing. Longer ignores "
-	  "longer glances.", MENU_LIVE( g_bodyYaw, followSeconds ) },
-	{ "Body", "Body turning", "Hands steer the body", "body_turn_hands", kItemToggle, 0, 1,
-	  nullptr, nullptr, nullptr, 0, false, true,
-	  "With both hands out in front, the body settles towards the middle of them.",
-	  MENU_LIVE( g_bodyYaw, useHands ) },
-	{ "Body", "Body turning", "Neck behind the eyes", "body_neck_back", kItemSlider, 0, 10,
-	  "%.1f u", nullptr, nullptr, 0, false, true,
-	  "Where the head pivots. The body hangs from this point.",
-	  MENU_LIVE( g_bodyYaw, neckBack ) },
-	{ "Body", "Body turning", "Neck below the eyes", "body_neck_down", kItemSlider, 0, 12,
-	  "%.1f u", nullptr, nullptr, 0, false, true,
-	  "Where the head pivots. The body hangs from this point.",
-	  MENU_LIVE( g_bodyYaw, neckDown ) },
+	{ "Body", "Body", "Soft body", "body_soft_amount", kItemChoice, 0, 0, nullptr, kSoftAmountNames,
+	  kSoftAmountValues, kSoftAmounts, false, false,
+	  "Full body, Jessica and Elexis: how much the chest and glutes give as they move.",
+	  []() -> float { return (float)g_softAmount; },
+	  []( float v ) { g_softAmount = (int)( v + 0.5f ); } },
+	{ "Body", "Body", "Neck length", "body_neck_length", kItemSlider, 4, 14, "%.1f u", nullptr,
+	  nullptr, 0, false, true,
+	  "Full body: how far below your eyes the body starts. Higher if you feel you have no "
+	  "neck, or the chest is in your face.",
+	  MENU_GLOBAL( g_neckLength ) },
+	{ "Body", "Body", "Lean back when looking down", "body_look_lean", kItemSlider, 0, 30,
+	  "%.0f deg", nullptr, nullptr, 0, false, true,
+	  "Full body: how far the chest leans back out of the way when you look down.",
+	  MENU_GLOBAL( g_lookLeanDeg ) },
 	{ "Body", "Hands", "Finger tracking", "body_fingers", kItemToggle, 0, 1, nullptr, nullptr,
 	  nullptr, 0, false, false, "Curl Blade's fingers with yours (where the controller can tell).",
 	  MENU_GLOBAL( g_bodyFingers ) },
@@ -5280,8 +5733,34 @@ static const MenuItem kVRMenuItems[] = {
 		  if ( s.mode != kHandMarkerOff )
 			  g_handMarker.Bind( GetInterface( "engine.dll", "VDebugOverlay003" ) );
 	  } },
+	{ "Body", "Body turning", "Body follows head turns", "body_yaw_tracking", kItemToggle, 0, 1,
+	  nullptr, nullptr, nullptr, 0, false, false,
+	  "Your body faces its own way and only turns when your head turns far, or stays "
+	  "turned. The holsters, magazine pouch and shoulders go with the body, not the "
+	  "head. Off: they turn with the head, as before.",
+	  MENU_LIVE( g_bodyYaw, enabled ) },
+	{ "Body", "Body turning", "Head twist before the body turns", "body_twist_max", kItemSlider,
+	  10, 90, "%.0f deg", nullptr, nullptr, 0, false, true,
+	  "How far you can look to the side before your body is dragged round with your head.",
+	  MENU_LIVE( g_bodyYaw, maxTwist ) },
+	{ "Body", "Body turning", "Body settles in", "body_turn_seconds", kItemSlider, 0.2f, 5,
+	  "%.1f s", nullptr, nullptr, 0, false, true,
+	  "How long the body takes to come round to where you are facing. Longer ignores "
+	  "longer glances.", MENU_LIVE( g_bodyYaw, followSeconds ) },
+	{ "Body", "Body turning", "Hands steer the body", "body_turn_hands", kItemToggle, 0, 1,
+	  nullptr, nullptr, nullptr, 0, false, true,
+	  "With both hands out in front, the body settles towards the middle of them.",
+	  MENU_LIVE( g_bodyYaw, useHands ) },
+	{ "Body", "Body turning", "Neck behind the eyes", "body_neck_back", kItemSlider, 0, 10,
+	  "%.1f u", nullptr, nullptr, 0, false, true,
+	  "Where the head pivots, for the holsters and the shoulders.",
+	  MENU_LIVE( g_bodyYaw, neckBack ) },
+	{ "Body", "Body turning", "Neck below the eyes", "body_neck_down", kItemSlider, 0, 12,
+	  "%.1f u", nullptr, nullptr, 0, false, true,
+	  "Where the head pivots, for the holsters and the shoulders.",
+	  MENU_LIVE( g_bodyYaw, neckDown ) },
 	{ "Body", "Arms", "Arms follow the hands", "body_arm_ik", kItemToggle, 0, 1, nullptr, nullptr,
-	  nullptr, 0, false, false, "Bend Blade's arms to reach your hands.",
+	  nullptr, 0, false, true, "Bend Blade's arms to reach your hands.",
 	  []() -> float { return Body().renderable.GetArmModel().enabled ? 1.0f : 0.0f; },
 	  []( float v ) {
 		  BodyRenderable::ArmModel a = Body().renderable.GetArmModel();
@@ -5289,7 +5768,7 @@ static const MenuItem kVRMenuItems[] = {
 		  Body().renderable.SetArmModel( a );
 	  } },
 	{ "Body", "Arms", "Shoulder width", "body_shoulder_out", kItemSlider, 0, 15, "%.1f u", nullptr,
-	  nullptr, 0, false, false, "How far out from the neck the shoulders sit.",
+	  nullptr, 0, false, true, "How far out from the neck the shoulders sit.",
 	  []() -> float { return Body().renderable.GetArmModel().out; },
 	  []( float v ) {
 		  BodyRenderable::ArmModel a = Body().renderable.GetArmModel();
@@ -5312,18 +5791,8 @@ static const MenuItem kVRMenuItems[] = {
 		  a.back = v;
 		  Body().renderable.SetArmModel( a );
 	  } },
-	{ "Body", "Arms", "Off hand wrist bend", "body_wrist_max_off", kItemSlider, 0, 120, "%.0f deg",
-	  nullptr, nullptr, 0, false, false,
-	  "How far the off hand may bend at the wrist before the forearm follows it. Low "
-	  "values lock the hand and forearm together.",
-	  []() -> float { return Body().renderable.GetArmModel().wristMaxOff; },
-	  []( float v ) {
-		  BodyRenderable::ArmModel a = Body().renderable.GetArmModel();
-		  a.wristMaxOff = v;
-		  Body().renderable.SetArmModel( a );
-	  } },
 	{ "Body", "Arms", "Gun hand wrist bend", "body_wrist_max", kItemSlider, 0, 120, "%.0f deg",
-	  nullptr, nullptr, 0, false, false,
+	  nullptr, nullptr, 0, false, true,
 	  "The same for the gun hand. Kept low so the glove's cuff stays in the shape the "
 	  "gun grips were posed with; raise it for a looser wrist.",
 	  []() -> float { return Body().renderable.GetArmModel().wristMax; },
@@ -5332,42 +5801,85 @@ static const MenuItem kVRMenuItems[] = {
 		  a.wristMax = v;
 		  Body().renderable.SetArmModel( a );
 	  } },
-	{ "Body", "Off hand", "Off hand forward", "body_hand_forward", kItemSlider, -10, 10, "%.1f u",
+	{ "Body", "Arms", "Off hand wrist bend", "body_wrist_max_off", kItemSlider, 0, 120, "%.0f deg",
+	  nullptr, nullptr, 0, false, true,
+	  "How far the off hand may bend at the wrist before the forearm follows it. Low "
+	  "values lock the hand and forearm together.",
+	  []() -> float { return Body().renderable.GetArmModel().wristMaxOff; },
+	  []( float v ) {
+		  BodyRenderable::ArmModel a = Body().renderable.GetArmModel();
+		  a.wristMaxOff = v;
+		  Body().renderable.SetArmModel( a );
+	  } },
+	{ "Body", "Off hand position", "Off hand forward", "body_hand_forward", kItemSlider, -10, 10, "%.1f u",
 	  nullptr, nullptr, 0, false, true, "Moves Blade's off hand along the controller.",
 	  MENU_GLOBAL( g_bodyHandOffset.x ) },
-	{ "Body", "Off hand", "Off hand right", "body_hand_right", kItemSlider, -10, 10, "%.1f u",
+	{ "Body", "Off hand position", "Off hand right", "body_hand_right", kItemSlider, -10, 10, "%.1f u",
 	  nullptr, nullptr, 0, false, true, "Moves Blade's off hand sideways on the controller.",
 	  MENU_GLOBAL( g_bodyHandOffset.y ) },
-	{ "Body", "Off hand", "Off hand up", "body_hand_up", kItemSlider, -10, 10, "%.1f u", nullptr,
+	{ "Body", "Off hand position", "Off hand up", "body_hand_up", kItemSlider, -10, 10, "%.1f u", nullptr,
 	  nullptr, 0, false, true, "Moves Blade's off hand up or down on the controller.",
 	  MENU_GLOBAL( g_bodyHandOffset.z ) },
 
-	// ---- View --------------------------------------------------------------
+	// ---- View ----------------------------------------------------------------
+	{ "View", "Third person", "Play in", "third_person", kItemChoice, 0, 0, nullptr, kViewNames,
+	  kViewValues, 3, false, false,
+	  "First person, over your character's shoulder, or looking down on the whole place like a "
+	  "board game. Also Ctrl+Alt+F8, or d-pad down on a gamepad.",
+	  []() -> float { return (float)g_third.Settings().mode; },
+	  []( float v ) { SetThirdPerson( (int)( v + 0.5f ) ); } },
+	{ "View", "Third person", "Distance", "third_person_distance", kItemSlider, 0.8f, 3.5f, "%.2f m",
+	  nullptr, nullptr, 0, false, false, "How far behind the character you are.",
+	  MENU_LIVE( g_third, back ) },
+	{ "View", "Third person", "Height", "third_person_height", kItemSlider, -0.3f, 1.0f, "%.2f m",
+	  nullptr, nullptr, 0, false, false, "How far above the character's eyes you are.",
+	  MENU_LIVE( g_third, up ) },
+	{ "View", "Third person", "To the side", "third_person_side", kItemSlider, -1.0f, 1.0f, "%.2f m",
+	  nullptr, nullptr, 0, false, false,
+	  "How far you are to the gun hand's side. Negative: the other shoulder.",
+	  MENU_LIVE( g_third, side ) },
+	{ "View", "Third person", "Aim help", "third_person_aim_help", kItemSlider, 0.0f, 1.0f, "%.2f", nullptr,
+	  nullptr, 0, false, false,
+	  "How near an enemy you have to point for the shot to go to them. 0 = off.",
+	  MENU_LIVE( g_third, aimHelp ) },
+	{ "View", "Third person", "Turn when walking", "third_person_free_turn", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "The character faces the way it walks, and turns to what you point at when you shoot, zoom or "
+	  "squeeze a grip. Off: it always faces what you point at.",
+	  MENU_LIVE( g_third, freeTurn ) },
+	{ "View", "Third person", "Copy my movements", "third_person_mirror", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, false,
+	  "Third person only: the character does what your head and hands do, reloading and holsters "
+	  "included. Off: it moves by animation and you use the buttons.",
+	  MENU_LIVE( g_third, mirror ) },
+	{ "View", "Third person", "Ladder climb speed", "third_person_climb_pace", kItemSlider, 0.4f, 3.0f, "%.1fx",
+	  nullptr, nullptr, 0, false, true,
+	  "How fast the character's hands and feet go on a ladder. Only the look: climbing is as fast as ever.",
+	  []() -> float { return g_bodyAnim.ClimbPace(); }, []( float v ) { g_bodyAnim.SetClimbPace( v ); } },
+	{ "View", "Third person", "Come closer at walls", "third_person_walls", kItemToggle, 0, 1, nullptr,
+	  nullptr, nullptr, 0, false, true, "Keeps you out of the walls and ceiling behind your character.",
+	  []() -> float { return g_third.Settings().walls ? 1.0f : 0.0f; },
+	  []( float v ) { auto s = g_third.Settings(); s.walls = v >= 0.5f; g_third.SetSettings( s ); } },
+	{ "View", "Board", "Character size", "board_size", kItemSlider, 8.0f, 60.0f, "%.0f cm", nullptr, nullptr,
+	  0, false, false, "How tall your character stands on the board. Indoors it is bigger, to fit the room.",
+	  MENU_LIVE( g_third, boardSize ) },
+	{ "View", "Board", "Distance", "board_distance", kItemSlider, 0.2f, 1.5f, "%.2f m", nullptr, nullptr, 0,
+	  false, false, "How far in front of you the character is.", MENU_LIVE( g_third, boardBack ) },
+	{ "View", "Board", "Height", "board_height", kItemSlider, 0.1f, 1.2f, "%.2f m", nullptr, nullptr, 0,
+	  false, false, "How far below your eyes the board is.", MENU_LIVE( g_third, boardUp ) },
+	{ "View", "Board", "Fit under ceilings", "board_walls", kItemToggle, 0, 1, nullptr, nullptr, nullptr, 0,
+	  false, true,
+	  "Indoors the board grows until you are under the ceiling. Off: it stays small and you look in "
+	  "through the roof, where the game allows it.",
+	  MENU_LIVE( g_third, boardWalls ) },
+
+	// ---- HUD -----------------------------------------------------------------
 	{ "HUD", "HUD", "HUD style", "hud_mode", kItemChoice, 0, 0, nullptr, kHudModeNames,
 	  kHudModeValues, 3, false, false,
 	  "Vanilla: the game's own HUD. Immersive: ammo on the inside of the gun hand's wrist "
 	  "(turn it towards you), health on the other. Hardcore: no ammo counts except on a magazine "
 	  "you take out, no health number, and no arrows showing where a hit came from.",
 	  MENU_LIVE( g_hudPanel, mode ) },
-	{ "HUD", "Ammo panel (gun hand)", "Along the gun", "hud_ammo_forward", kItemSlider, -12, 6,
-	  "%.1f u", nullptr, nullptr, 0, false, false,
-	  "Where the panel sits along the gun from your hand (negative = back towards the wrist).",
-	  MENU_LIVE( g_hudPanel, forward ) },
-	{ "HUD", "Ammo panel (gun hand)", "Up / down", "hud_ammo_up", kItemSlider, -6, 6, "%.1f u",
-	  nullptr, nullptr, 0, false, false, "Up or down the hand.", MENU_LIVE( g_hudPanel, up ) },
-	{ "HUD", "Ammo panel (gun hand)", "Off the wrist", "hud_ammo_out", kItemSlider, 0, 8, "%.1f u",
-	  nullptr, nullptr, 0, false, false, "How far the panel stands off the inside of the wrist.",
-	  MENU_LIVE( g_hudPanel, out ) },
-	{ "HUD", "Ammo panel (gun hand)", "Size", "hud_ammo_size", kItemSlider, 1, 10, "%.1f u",
-	  nullptr, nullptr, 0, false, false, "How wide the panel is.", MENU_LIVE( g_hudPanel, width ) },
-	{ "HUD", "Ammo panel (gun hand)", "Shows when facing within", "hud_ammo_show_angle",
-	  kItemSlider, 15, 70, "%.0f deg", nullptr, nullptr, 0, false, false,
-	  "How squarely the inside of the wrist must face you before the panel shows. Smaller "
-	  "means turning the wrist further.", MENU_LIVE( g_hudPanel, showAngle ) },
-	{ "HUD", "Subtitles", "Below eye line", "hud_caption_down", kItemSlider, 0, 45, "%.0f deg",
-	  nullptr, nullptr, 0, false, false,
-	  "How far below the middle of your view the subtitles sit. They follow your head.",
-	  MENU_GLOBAL( Stereo().m_captionDown ) },
 	{ "HUD", "Subtitles", "Size", "hud_caption_size", kItemSlider, 1.0f, 5.0f, "%.1f", nullptr,
 	  nullptr, 0, false, false,
 	  "How big the subtitle text is: 1 is the game's own (tiny in a headset). Takes effect "
@@ -5377,118 +5889,142 @@ static const MenuItem kVRMenuItems[] = {
 	  nullptr, 0, false, false, "How big the game's hint box (the control tips) is.",
 	  MENU_GLOBAL( Stereo().m_hintSize ) },
 	{ "HUD", "Subtitles", "Width", "hud_caption_width", kItemSlider, 0.25f, 0.9f, "%.2f", nullptr,
-	  nullptr, 0, false, false, "How much of your view the subtitle box spans; lines wrap to it.",
+	  nullptr, 0, false, true, "How much of your view the subtitle box spans; lines wrap to it.",
 	  MENU_GLOBAL( Stereo().m_captionWidth ) },
+	{ "HUD", "Subtitles", "Below eye line", "hud_caption_down", kItemSlider, 0, 45, "%.0f deg",
+	  nullptr, nullptr, 0, false, true,
+	  "How far below the middle of your view the subtitles sit. They follow your head.",
+	  MENU_GLOBAL( Stereo().m_captionDown ) },
 	{ "HUD", "Subtitles", "Hints above subtitles", "hud_hint_above", kItemSlider, 0, 30,
-	  "%.0f deg", nullptr, nullptr, 0, false, false,
+	  "%.0f deg", nullptr, nullptr, 0, false, true,
 	  "The game's hint box (the control tips) sits this far above the subtitles.",
 	  MENU_GLOBAL( Stereo().m_hintAbove ) },
-	{ "HUD", "Radio caller", "Size", "hud_radio_size", kItemSlider, 0.5f, 4.0f, "%.1f", nullptr,
-	  nullptr, 0, false, false, "How big the face of whoever is on the radio is.",
-	  MENU_GLOBAL( Stereo().m_radioSize ) },
-	{ "HUD", "Radio caller", "Left", "hud_radio_left", kItemSlider, -40, 40, "%.0f deg", nullptr,
-	  nullptr, 0, false, false, "How far left of the middle of your view the radio face sits.",
-	  MENU_GLOBAL( Stereo().m_radioLeft ) },
-	{ "HUD", "Radio caller", "Up", "hud_radio_up", kItemSlider, -30, 30, "%.0f deg", nullptr,
-	  nullptr, 0, false, false, "How far above the middle of your view the radio face sits.",
-	  MENU_GLOBAL( Stereo().m_radioUp ) },
+	{ "HUD", "Ammo panel (gun hand)", "Along the gun", "hud_ammo_forward", kItemSlider, -12, 6,
+	  "%.1f u", nullptr, nullptr, 0, false, true,
+	  "Where the panel sits along the gun from your hand (negative = back towards the wrist).",
+	  MENU_LIVE( g_hudPanel, forward ) },
+	{ "HUD", "Ammo panel (gun hand)", "Up / down", "hud_ammo_up", kItemSlider, -6, 6, "%.1f u",
+	  nullptr, nullptr, 0, false, true, "Up or down the hand.", MENU_LIVE( g_hudPanel, up ) },
+	{ "HUD", "Ammo panel (gun hand)", "Off the wrist", "hud_ammo_out", kItemSlider, 0, 8, "%.1f u",
+	  nullptr, nullptr, 0, false, true, "How far the panel stands off the inside of the wrist.",
+	  MENU_LIVE( g_hudPanel, out ) },
+	{ "HUD", "Ammo panel (gun hand)", "Size", "hud_ammo_size", kItemSlider, 1, 10, "%.1f u",
+	  nullptr, nullptr, 0, false, true, "How wide the panel is.", MENU_LIVE( g_hudPanel, width ) },
+	{ "HUD", "Ammo panel (gun hand)", "Shows when facing within", "hud_ammo_show_angle",
+	  kItemSlider, 15, 70, "%.0f deg", nullptr, nullptr, 0, false, true,
+	  "How squarely the inside of the wrist must face you before the panel shows. Smaller "
+	  "means turning the wrist further.", MENU_LIVE( g_hudPanel, showAngle ) },
 	{ "HUD", "Health panel (off hand)", "Along the forearm", "hud_wrist_forward", kItemSlider, -12,
-	  6, "%.1f u", nullptr, nullptr, 0, false, false,
+	  6, "%.1f u", nullptr, nullptr, 0, false, true,
 	  "Where the health panel sits along the off hand (negative = back towards the elbow).",
 	  MENU_LIVE( g_hudPanel, wristForward ) },
 	{ "HUD", "Health panel (off hand)", "Across the wrist", "hud_wrist_up", kItemSlider, -6, 6,
-	  "%.1f u", nullptr, nullptr, 0, false, false, "Moves the panel across the wrist.",
+	  "%.1f u", nullptr, nullptr, 0, false, true, "Moves the panel across the wrist.",
 	  MENU_LIVE( g_hudPanel, wristUp ) },
 	{ "HUD", "Health panel (off hand)", "Off the wrist", "hud_wrist_out", kItemSlider, 0, 8,
-	  "%.1f u", nullptr, nullptr, 0, false, false, "How far the panel stands off the wrist.",
+	  "%.1f u", nullptr, nullptr, 0, false, true, "How far the panel stands off the wrist.",
 	  MENU_LIVE( g_hudPanel, wristOut ) },
 	{ "HUD", "Health panel (off hand)", "Turn towards underside", "hud_wrist_tilt", kItemSlider,
-	  -60, 90, "%.0f deg", nullptr, nullptr, 0, false, false,
+	  -60, 90, "%.0f deg", nullptr, nullptr, 0, false, true,
 	  "0: the panel faces the palm's way. 90: it faces straight out of the underside of the "
 	  "wrist. In between turns it round the forearm.",
 	  MENU_LIVE( g_hudPanel, wristTilt ) },
 	{ "HUD", "Health panel (off hand)", "Size", "hud_wrist_size", kItemSlider, 1, 10, "%.1f u",
-	  nullptr, nullptr, 0, false, false, "How wide the panel is; the health circle is a little under half of it.",
+	  nullptr, nullptr, 0, false, true, "How wide the panel is; the health circle is a little under half of it.",
 	  MENU_LIVE( g_hudPanel, wristSize ) },
 	{ "HUD", "Health panel (off hand)", "Shows when facing within", "hud_wrist_show_angle",
-	  kItemSlider, 15, 70, "%.0f deg", nullptr, nullptr, 0, false, false,
+	  kItemSlider, 15, 70, "%.0f deg", nullptr, nullptr, 0, false, true,
 	  "How squarely the panel must face you before it shows.",
 	  MENU_LIVE( g_hudPanel, wristShowAngle ) },
-	{ "Image", "Image", "Image adjustments", "image_adjust", kItemToggle, 0, 1, nullptr, nullptr,
-	  nullptr, 0, false, false,
-	  "Turns every setting on this page on or off, to compare. With every value at its "
-	  "default the pass is skipped and costs nothing.", MENU_LIVE( g_imageAdjust, enabled ) },
-	{ "Image", "Image", "Brightness", "image_brightness", kItemSlider, -0.3f, 0.3f, "%+.2f",
-	  nullptr, nullptr, 0, false, false,
-	  "Lifts or lowers everything evenly, blacks included. 0 = unchanged.",
-	  MENU_LIVE( g_imageAdjust, brightness ) },
-	{ "Image", "Image", "Contrast", "image_contrast", kItemSlider, 0.5f, 1.8f, "%.2f", nullptr,
-	  nullptr, 0, false, false,
-	  "Spreads the darks and lights apart (above 1) or together (below 1). 1 = unchanged.",
-	  MENU_LIVE( g_imageAdjust, contrast ) },
-	{ "Image", "Image", "Gamma", "image_gamma", kItemSlider, 0.5f, 2.2f, "%.2f", nullptr, nullptr,
-	  0, false, false,
-	  "Brightens (above 1) or darkens the mid-tones, leaving pure black and white alone. "
-	  "The best fix for dark areas you cannot see into. 1 = unchanged.",
-	  MENU_LIVE( g_imageAdjust, gamma ) },
-	{ "Image", "Image", "Saturation", "image_saturation", kItemSlider, 0.0f, 2.0f, "%.2f", nullptr,
-	  nullptr, 0, false, false, "Colour strength. 0 = grey, 1 = unchanged.",
-	  MENU_LIVE( g_imageAdjust, saturation ) },
-	{ "Image", "Effects", "Sharpening", "image_sharpen", kItemSlider, 0.0f, 1.0f, "%.2f", nullptr,
-	  nullptr, 0, false, false,
-	  "Contrast-adaptive sharpening: crisper edges and textures, gentler where the image "
-	  "is already sharp, so no bright halos. 0 = off.",
-	  MENU_LIVE( g_imageAdjust, sharpen ) },
-	{ "Image", "Effects", "Fake HDR", "image_fake_hdr", kItemSlider, 0.0f, 1.0f, "%.2f", nullptr,
-	  nullptr, 0, false, false,
-	  "Adds depth to the flat lighting: local contrast, lifted shadows and richer mid-tones, "
-	  "without clipping the highlights. 0 = off.",
-	  MENU_LIVE( g_imageAdjust, hdr ) },
-	{ "View", "Head", "Positional tracking", "positional_tracking", kItemToggle, 0, 1, nullptr,
-	  nullptr, nullptr, 0, false, false, "Lean and walk in the room. Off: rotation only.",
-	  []() -> float { return g_camera.PositionalTracking() ? 1.0f : 0.0f; },
-	  []( float v ) { g_camera.SetPositionalTracking( v >= 0.5f ); } },
-	{ "View", "Head", "Head roll", "apply_roll", kItemToggle, 0, 1, nullptr, nullptr, nullptr, 0,
-	  false, true, "Tilt the view when you tilt your head.",
-	  []() -> float { return g_camera.ApplyRoll() ? 1.0f : 0.0f; },
-	  []( float v ) { g_camera.SetApplyRoll( v >= 0.5f ); } },
-	{ "View", "HUD", "HUD distance", "hud_anchor_forward", kItemSlider, 30, 150, "%.0f u", nullptr,
-	  nullptr, 0, false, false, "How far in front of you the HUD floats.",
+	{ "HUD", "Radio caller", "Size", "hud_radio_size", kItemSlider, 0.5f, 4.0f, "%.1f", nullptr,
+	  nullptr, 0, false, true, "How big the face of whoever is on the radio is.",
+	  MENU_GLOBAL( Stereo().m_radioSize ) },
+	{ "HUD", "Radio caller", "Left", "hud_radio_left", kItemSlider, -40, 40, "%.0f deg", nullptr,
+	  nullptr, 0, false, true, "How far left of the middle of your view the radio face sits.",
+	  MENU_GLOBAL( Stereo().m_radioLeft ) },
+	{ "HUD", "Radio caller", "Up", "hud_radio_up", kItemSlider, -30, 30, "%.0f deg", nullptr,
+	  nullptr, 0, false, true, "How far above the middle of your view the radio face sits.",
+	  MENU_GLOBAL( Stereo().m_radioUp ) },
+	{ "HUD", "Game's own HUD", "HUD distance", "hud_anchor_forward", kItemSlider, 30, 150, "%.0f u", nullptr,
+	  nullptr, 0, false, true, "How far in front of you the HUD floats.",
 	  MENU_GLOBAL( g_hudAnchorForward ) },
-	{ "View", "HUD", "HUD right", "hud_anchor_right", kItemSlider, -60, 60, "%.0f u", nullptr,
-	  nullptr, 0, false, false, "Moves the HUD left or right.", MENU_GLOBAL( g_hudAnchorRight ) },
-	{ "View", "HUD", "HUD height", "hud_anchor_up", kItemSlider, -60, 40, "%.0f u", nullptr, nullptr,
-	  0, false, false, "Moves the HUD up or down.", MENU_GLOBAL( g_hudAnchorUp ) },
-	{ "View", "HUD", "HUD size", "hud_anchor_scale", kItemSlider, 0.4f, 2, "%.2f", nullptr, nullptr,
-	  0, false, false, "How big the HUD is.",
+	{ "HUD", "Game's own HUD", "HUD right", "hud_anchor_right", kItemSlider, -60, 60, "%.0f u", nullptr,
+	  nullptr, 0, false, true, "Moves the HUD left or right.", MENU_GLOBAL( g_hudAnchorRight ) },
+	{ "HUD", "Game's own HUD", "HUD height", "hud_anchor_up", kItemSlider, -60, 40, "%.0f u", nullptr, nullptr,
+	  0, false, true, "Moves the HUD up or down.", MENU_GLOBAL( g_hudAnchorUp ) },
+	{ "HUD", "Game's own HUD", "HUD size", "hud_anchor_scale", kItemSlider, 0.4f, 2, "%.2f", nullptr, nullptr,
+	  0, false, true, "How big the HUD is.",
 	  []() -> float { return Stereo().HudScale(); },
 	  []( float v ) { Stereo().SetHudScale( v ); } },
-	{ "View", "HUD", "HUD depth", "hud_anchor_depth", kItemSlider, 0, 80, "%.0f", nullptr, nullptr,
-	  0, false, false,
+	{ "HUD", "Game's own HUD", "HUD depth", "hud_anchor_depth", kItemSlider, 0, 80, "%.0f", nullptr, nullptr,
+	  0, false, true,
 	  "How far away the game's HUD looks, in units (about an inch each). Nearer than the gun "
 	  "keeps it from splitting into two when it is drawn over the gun. 0 = the anchor's own.",
 	  []() -> float { return Stereo().HudDepth(); },
 	  []( float v ) { Stereo().SetHudDepth( v ); } },
-	{ "View", "Rendering", "Resolution scale", "vr_resolution_scale", kItemSlider, 0.5f, 2, "%.2f",
+
+	// ---- Graphics ------------------------------------------------------------
+	{ "Graphics", "Rendering", "Resolution scale", "vr_resolution_scale", kItemSlider, 0.5f, 2, "%.2f",
 	  nullptr, nullptr, 0, true, false,
 	  "Render size against the headset's recommended size. Lower is faster.",
 	  []() -> float { return g_config.GetFloat( "vr_resolution_scale", 1.0f ); },
 	  []( float v ) { CfgSetFloat( "vr_resolution_scale", v ); } },
+	{ "Graphics", "Rendering", "Draw distance", "draw_distance", kItemChoice, 0, 0, nullptr,
+	  kDrawDistNames, kDrawDistValues, 5, false, false,
+	  "How far off props fade out, against the game's own distances. Further can cost "
+	  "frame rate in the big outdoor maps.",
+	  []() -> float {
+		  for ( int i = 0; i < 5; ++i )
+			  if ( fabsf( g_drawDistance - (float)atof( kDrawDistValues[i] ) ) < 0.01f )
+				  return (float)i;
+		  return -1.0f;
+	  },
+	  []( float v ) { g_drawDistance = (float)atof( kDrawDistValues[(int)( v + 0.5f )] ); } },
+	{ "Graphics", "Image", "Image adjustments", "image_adjust", kItemToggle, 0, 1, nullptr, nullptr,
+	  nullptr, 0, false, false,
+	  "Turns every setting on this page on or off, to compare. With every value at its "
+	  "default the pass is skipped and costs nothing.", MENU_LIVE( g_imageAdjust, enabled ) },
+	{ "Graphics", "Image", "Brightness", "image_brightness", kItemSlider, -0.3f, 0.3f, "%+.2f",
+	  nullptr, nullptr, 0, false, false,
+	  "Lifts or lowers everything evenly, blacks included. 0 = unchanged.",
+	  MENU_LIVE( g_imageAdjust, brightness ) },
+	{ "Graphics", "Image", "Contrast", "image_contrast", kItemSlider, 0.5f, 1.8f, "%.2f", nullptr,
+	  nullptr, 0, false, false,
+	  "Spreads the darks and lights apart (above 1) or together (below 1). 1 = unchanged.",
+	  MENU_LIVE( g_imageAdjust, contrast ) },
+	{ "Graphics", "Image", "Gamma", "image_gamma", kItemSlider, 0.5f, 2.2f, "%.2f", nullptr, nullptr,
+	  0, false, false,
+	  "Brightens (above 1) or darkens the mid-tones, leaving pure black and white alone. "
+	  "The best fix for dark areas you cannot see into. 1 = unchanged.",
+	  MENU_LIVE( g_imageAdjust, gamma ) },
+	{ "Graphics", "Image", "Saturation", "image_saturation", kItemSlider, 0.0f, 2.0f, "%.2f", nullptr,
+	  nullptr, 0, false, false, "Colour strength. 0 = grey, 1 = unchanged.",
+	  MENU_LIVE( g_imageAdjust, saturation ) },
+	{ "Graphics", "Effects", "Sharpening", "image_sharpen", kItemSlider, 0.0f, 1.0f, "%.2f", nullptr,
+	  nullptr, 0, false, false,
+	  "Contrast-adaptive sharpening: crisper edges and textures, gentler where the image "
+	  "is already sharp, so no bright halos. 0 = off.",
+	  MENU_LIVE( g_imageAdjust, sharpen ) },
+	{ "Graphics", "Effects", "Fake HDR", "image_fake_hdr", kItemSlider, 0.0f, 1.0f, "%.2f", nullptr,
+	  nullptr, 0, false, false,
+	  "Adds depth to the flat lighting: local contrast, lifted shadows and richer mid-tones, "
+	  "without clipping the highlights. 0 = off.",
+	  MENU_LIVE( g_imageAdjust, hdr ) },
 
-	// ---- Menu --------------------------------------------------------------
+	// ---- Menu ----------------------------------------------------------------
 	{ "Menu", "This panel", "Opacity", "vr_menu_opacity", kItemSlider, 0.3f, 1, "%.2f", nullptr,
-	  nullptr, 0, false, false, "1 is solid; lower lets the game show through.",
+	  nullptr, 0, false, true, "1 is solid; lower lets the game show through.",
 	  MENU_GLOBAL( g_vrMenuOpacity ) },
 	{ "Menu", "This panel", "Distance", "vr_menu_distance", kItemSlider, 20, 80, "%.0f u", nullptr,
-	  nullptr, 0, false, false, "How far away this panel is (40 is about a metre).",
+	  nullptr, 0, false, true, "How far away this panel is (40 is about a metre).",
 	  []() -> float { return g_config.GetFloat( "vr_menu_distance", 40.0f ); },
 	  []( float v ) { CfgSetFloat( "vr_menu_distance", v ); VRMenuApplyPanel(); } },
 	{ "Menu", "This panel", "Size", "vr_menu_width", kItemSlider, 25, 60, "%.0f deg", nullptr,
-	  nullptr, 0, false, false, "How wide this panel is, as an angle.",
+	  nullptr, 0, false, true, "How wide this panel is, as an angle.",
 	  []() -> float { return g_config.GetFloat( "vr_menu_width", 40.0f ); },
 	  []( float v ) { CfgSetFloat( "vr_menu_width", v ); VRMenuApplyPanel(); } },
 	{ "Menu", "This panel", "Height", "vr_menu_pitch", kItemSlider, -40, 20, "%.0f deg", nullptr,
-	  nullptr, 0, false, false, "Above (positive) or below eye level.",
+	  nullptr, 0, false, true, "Above (positive) or below eye level.",
 	  []() -> float { return g_config.GetFloat( "vr_menu_pitch", -8.0f ); },
 	  []( float v ) { CfgSetFloat( "vr_menu_pitch", v ); VRMenuApplyPanel(); } },
 };
@@ -5529,6 +6065,12 @@ static void SetupGamepad()
 	s.crouchToggle = g_config.GetBool( "gamepad_crouch_toggle", true );
 	s.zoomToggle = g_config.GetBool( "gamepad_zoom_toggle", false );
 	s.animations = g_config.GetBool( "gamepad_animations", true );
+	const char* gyro = g_config.GetString( "gamepad_gyro", "aim" );
+	s.gyro = gyro && !_stricmp( gyro, "off" ) ? kGyroOff
+			 : gyro && !_stricmp( gyro, "always" ) ? kGyroAlways : kGyroAiming;
+	s.gyroSpeed = g_config.GetFloat( "gamepad_gyro_speed", 1.5f );
+	s.gyroRange = g_config.GetFloat( "gamepad_gyro_range", 60.0f );
+	s.gyroMove = g_config.GetFloat( "gamepad_gyro_move", 0.6f );
 	const char* eye = g_config.GetString( "gamepad_aim_eye", "auto" );
 	s.aimEye = eye && !_stricmp( eye, "left" ) ? 1 : eye && !_stricmp( eye, "right" ) ? 2 : 0;
 	s.deadzone = g_config.GetFloat( "gamepad_deadzone", 0.24f );
@@ -5554,7 +6096,7 @@ static void SetupGamepad()
 	Set( kPadLS, g_config.GetString( "gamepad_ls", "inspect" ), kActInspect );
 	Set( kPadRS, g_config.GetString( "gamepad_rs", "melee" ), kActMelee );
 	Set( kPadUp, g_config.GetString( "gamepad_up", "pistol" ), kActPistol );
-	Set( kPadDown, g_config.GetString( "gamepad_down", "none" ), kActNone );
+	Set( kPadDown, g_config.GetString( "gamepad_down", "view" ), kActView );
 	Set( kPadLeft, g_config.GetString( "gamepad_left", "rifle" ), kActRifle );
 	Set( kPadRight, g_config.GetString( "gamepad_right", "shotgun" ), kActShotgun );
 	Set( kPadBack, g_config.GetString( "gamepad_back", "select" ), kActSelect );
@@ -5567,11 +6109,691 @@ static void SetupGamepad()
 // where the shot really goes (each gun's own bore, see SetBoreAngles) and that
 // point, closed a little each frame.
 static float g_padDist = 400.0f, g_padTrimPitch = 0.0f, g_padTrimYaw = 0.0f;
+
+// ---- THIRD PERSON --------------------------------------------------------------
+static const char* ViewName( int mode )
+{
+	return mode == 2 ? "board" : mode == 1 ? "third person" : "first person";
+}
+
+static void SetThirdPerson( int mode )
+{
+	ThirdPersonSettings s = g_third.Settings();
+	s.mode = mode < 0 || mode > 2 ? 0 : mode;
+	g_third.SetSettings( s );
+	// The crosshair is needed there even with the laser dot off.
+	if ( s.mode && !g_laserDot.Bound() )
+		g_laserDot.Bind( GetInterface( "engine.dll", "VDebugOverlay003" ) );
+	if ( s.mode && !g_laserDot.TraceBound() )
+		g_laserDot.BindTrace( GetInterface( "engine.dll", "EngineTraceClient003" ) );
+}
+
+// First person, third person, board, and round again.
+static void ToggleThirdPerson()
+{
+	const int mode = ( g_third.Settings().mode + 1 ) % 3;
+	SetThirdPerson( mode );
+	const char* text = mode == 2 ? "2" : mode == 1 ? "1" : "0";
+	g_config.Set( "third_person", text );
+	const char* keys[] = { "third_person" };
+	const char* values[] = { text };
+	Config::WriteKeys( SiblingPath( L"sinvr.cfg" ), keys, values, 1 );
+	Log( "view: %s", ViewName( mode ) );
+}
+
+static void SetupThirdPerson()
+{
+	ThirdPersonSettings s;
+	g_bodyAnim.SetClimbPace( g_config.GetFloat( "third_person_climb_pace", 1.0f ) );
+	s.back = g_config.GetFloat( "third_person_distance", 1.6f );
+	s.up = g_config.GetFloat( "third_person_height", 0.15f );
+	s.side = g_config.GetFloat( "third_person_side", 0.45f );
+	s.walls = g_config.GetBool( "third_person_walls", true );
+	s.mirror = g_config.GetBool( "third_person_mirror", false );
+	s.freeTurn = g_config.GetBool( "third_person_free_turn", true );
+	s.aimHelp = g_config.GetFloat( "third_person_aim_help", 0.5f );
+	s.boardSize = g_config.GetFloat( "board_size", 15.0f );
+	s.boardBack = g_config.GetFloat( "board_distance", 0.5f );
+	s.boardUp = g_config.GetFloat( "board_height", 0.35f );
+	s.boardWalls = g_config.GetBool( "board_walls", true );
+	g_third.SetSettings( s );
+	SetThirdPerson( g_config.GetInt( "third_person", 0 ) );
+}
+
+// ---- THE CHARACTER BY ITSELF ------------------------------------------------------
+//
+
+// The ladder the player is on: which way it is, and how far in front of it a climber
+// belongs. The player hangs exactly on the ladder's own line; the rungs are a model
+// beside it, and the map file says where (sdk/ladder_assist.h).
+static void FindRungs( PuppetState& p, const Vector& o, float floorZ, void* self, float reach )
+{
+	p.rungs = 0;
+	p.slideTo[0] = p.slideTo[1] = 0.0f;
+	const LadderInfo* l = Ladders().At( o.x, o.y, floorZ, 24.0f );
+	float x = 0.0f, y = 0.0f, dist = 20.0f;
+	if ( l && l->rungs )
+	{
+		p.rungs = 1;
+		x = l->toX;
+		y = l->toY;
+		dist = l->dist;
+	}
+	else if ( g_collisionTrace.Valid() )
+	{
+		// Not in the file: the nearest wall, squarely, and the usual distance.
+		float best = 1.0f;
+		for ( float up : { 36.0f, 8.0f } )
+			for ( int i = 0; i < 4 && ( up > 20.0f || !p.rungs ); ++i )
+			{
+				const float a = i * 1.57079633f, cx = cosf( a ), cy = sinf( a );
+				float fr = 1.0f;
+				Vector n;
+				const Vector s = { o.x, o.y, floorZ + up };
+				if ( g_collisionTrace.RayLadder( s, Vector{ s.x + cx * 48.0f, s.y + cy * 48.0f, s.z }, self, false, fr, n ) &&
+					 fr < best )
+				{
+					best = fr;
+					x = cx;
+					y = cy;
+					p.rungs = 2;
+				}
+			}
+	}
+	if ( !p.rungs )
+		return;
+	p.rungsYaw = atan2f( y, x ) * 57.29578f;
+	p.slideTo[0] = x * ( dist - reach );
+	p.slideTo[1] = y * ( dist - reach );
+	static int s_logged = 0;
+	if ( s_logged++ < 12 )
+		Log( "ladder: rungs %.0f units away%s, facing %.0f | the character reaches %.0f, so it hangs %.0f from the player",
+			 dist, p.rungs == 1 ? "" : " (guessed)", p.rungsYaw, reach, dist - reach );
+}
+
+static float TurnTo( float from, float to, float dt, float time )
+{
+	return NormalizeAngle( from + NormalizeAngle( to - from ) * ( 1.0f - expf( -dt / time ) ) );
+}
+
+constexpr float kFollowCrouchLift = 15.0f;   // units
+
+static void LeavePuppet()
+{
+	if ( !g_puppet.on )
+		return;
+	g_puppet = PuppetState();
+	Body().letGo = 0.0f;
+	Body().eyes.valid = false;
+	// The room was walked in without the player. Back in their head, it is over them
+	// again, not where the camera had got to.
+	g_camera.ShiftPositionReference( g_camera.PositionalOffset() );
+	Pad().ClearPuppetHands();
+	Body().renderable.SetPuppet( nullptr, Vector{ 0, 0, 0 }, 0.0f, false, 0.0f );
+	g_camera.SetCollideOffset( g_config.GetBool( "positional_collide", true ) );
+	g_input.SetHandsFree( false );
+	Stereo().ClearGiant();
+}
+
+// The clips fitted to the character being played, read once each. False when this
+// character cannot be animated; the mirror view is used then.
+static bool PuppetReady()
+{
+	static int s_who = -1;
+	if ( !g_bodyLoaded )      // the bones are still the last character's
+		return false;
+	if ( s_who != g_bodyCharacter )
+	{
+		s_who = g_bodyCharacter;
+		AnimSkeleton sk;
+		Body().renderable.FillAnimSkeleton( sk );
+		const bool female = kBodyCharacters[g_bodyCharacter].female;
+		// SiblingPath has one buffer for everybody.
+		const std::wstring humans = SiblingPath( female ? L"SE1\\models\\characters\\Humans\\female_shared.mdl"
+														: L"SE1\\models\\characters\\Humans\\male_shared.mdl" );
+		const std::wstring jumper = SiblingPath( L"SE1\\models\\characters\\SintekGrunt\\sintekgrunt_anims.mdl" );
+		const std::wstring extra = SiblingPath( L"sinvr_anims.bin" );
+		g_bodyAnim.Load( humans.c_str(), jumper.c_str(), extra.c_str(), female, sk );
+	}
+	return g_bodyAnim.Loaded();
+}
+
+// The eyes' distance apart, and where the panels are drawn from. Every frame, a menu
+// up or not: the head goes on moving.
+static void PuppetEyes( const CViewSetup& vs )
+{
+	const Vector& o = vs.origin;
+	const Vector vo = ViewOffset(), life = AtSeat( g_camera.PositionalOffset() );
+	Stereo().SetGiant( g_third.Scale(), Vector{ o.x + vo.x, o.y + vo.y, o.z + vo.z },
+					   Vector{ o.x + life.x, o.y + life.y, o.z + life.z } );
+	g_weaponWheel.PlaceIcons();
+}
+
+// Head and eyes, by gaze.h: the crosshair, or the player when that is behind its back.
+static void PuppetLook( PuppetState& p, BodyPose& pose, const Vector& from, const Vector& player, float dt )
+{
+	const auto Way = [&]( const Vector& at, float& yaw, float& pitch ) {
+		const float x = at.x - from.x, y = at.y - from.y, z = at.z - from.z, l = sqrtf( x * x + y * y );
+		yaw = atan2f( y, x ) * 57.29578f;
+		pitch = -atan2f( z, l ) * 57.29578f;
+		return sqrtf( l * l + z * z );
+	};
+	float ay, ap, py, pp;
+	const float aimFar = Way( g_third.AimAt(), ay, ap ), playerFar = Way( player, py, pp );
+	p.gaze.Update( p.face, ay, ap, py, pp, p.armed ? p.aim : 0.0f, dt );
+	pose.Face( g_bodyAnim.HeadBind(), p.gaze.HeadYaw(), p.gaze.HeadPitch(), 1.0f );
+	const float ey = ( p.face + p.gaze.EyeYaw() ) * 0.01745329252f, ep = p.gaze.EyePitch() * 0.01745329252f;
+	float d = p.gaze.AtPlayer() ? playerFar : aimFar;
+	d = d < 40.0f ? 40.0f : d;      // nearer, and the eyes cross
+	BodyProof& b = Body();
+	b.eyes.at = Vector{ from.x + cosf( ey ) * cosf( ep ) * d, from.y + sinf( ey ) * cosf( ep ) * d, from.z - sinf( ep ) * d };
+	b.eyes.valid = true;
+}
+
+// One frame of it: where the player looks from, what they point at, which way the
+// character turns, its pose, and the gun in its hands.
+static void PuppetFrame( IVRBackend& vr, const CViewSetup& vs, void* self, float dt )
+{
+	PuppetState& p = g_puppet;
+	const Vector o = vs.origin;
+	const float viewZ = g_lastViewOffsetZ > 1.0f ? g_lastViewOffsetZ : 64.0f;
+	const float floorZ = o.z - viewZ;
+	const float recentre = (float)g_camera.RecentreCount();
+	const bool first = !p.on;
+	if ( first )
+	{
+		p = PuppetState();
+		p.on = true;
+		p.face = g_camera.ViewAngles().y;
+		p.last = Vector{ o.x, o.y, floorZ };
+		p.swings = g_viewModelAnim.Swings();
+	}
+	// The head is nowhere near the character: walls beside IT are no concern. Every
+	// frame, because rereading the config turns it on again.
+	g_camera.SetCollideOffset( false );
+	g_camera.SetDuckCompensation( 0.0f );
+	p.dt = dt;
+
+	const auto wall = [self]( const Vector& a, const Vector& e, float& fr, bool& solid ) {
+		return g_collisionTrace.Valid() && g_collisionTrace.RayWorld( a, e, self, fr, solid );
+	};
+	g_third.UpdateAnimatedSeat( o, floorZ, g_camera.BodyYaw(), vr.IsLeftHanded(), first || recentre != p.recentre, dt,
+								wall );
+	p.recentre = recentre;
+
+	// How it moves, from where it went.
+	{
+		const float d[3] = { o.x - p.last.x, o.y - p.last.y, ( o.z - viewZ ) - p.last.z };
+		p.last = Vector{ o.x, o.y, o.z - viewZ };
+		if ( !first && dt > 0.0005f && d[0] * d[0] + d[1] * d[1] < 60.0f * 60.0f && fabsf( d[2] ) < 60.0f )
+		{
+			const float was = p.vel[2], k = 1.0f - expf( -dt / 0.03f );
+			for ( int i = 0; i < 3; ++i )
+				p.vel[i] += ( d[i] / dt - p.vel[i] ) * k;
+			// Off the ground and not speeding up downwards: held by a ladder.
+			const float pull = ( p.vel[2] - was ) / dt;
+			p.airSpeed += ( pull - p.airSpeed ) * ( 1.0f - expf( -dt / 0.1f ) );
+		}
+		else
+			p.vel[0] = p.vel[1] = p.vel[2] = p.airSpeed = 0.0f;
+	}
+	const bool ground = ( g_playerFlags & 1 ) != 0;
+	const bool held = !ground && p.airSpeed > -250.0f && p.airSpeed < 250.0f && fabsf( p.vel[2] ) < 260.0f;
+	p.steadyFor = held && g_lastWaterLevel < 2 ? p.steadyFor + dt : 0.0f;
+	// The game's own word for it: MOVETYPE_LADDER.
+	static const int s_moveType = g_netProps.FindAnywhere( "m_MoveType", nullptr );
+	const int moveType = self && s_moveType > 0
+							 ? *reinterpret_cast<const int*>( reinterpret_cast<const char*>( self ) + s_moveType ) : -1;
+	const bool ladder = moveType > 0 && moveType < 16 ? moveType == 9 : p.steadyFor > 0.35f;
+	static int s_was = -2, s_told = 0;
+	if ( moveType != s_was && s_told < 30 )
+	{
+		++s_told;
+		Log( "ladder: move type %d (at 0x%X), 9 is a ladder | by its movement %s", moveType, s_moveType,
+			 p.steadyFor > 0.35f ? "yes" : "no" );
+	}
+	s_was = moveType;
+	if ( !ladder )
+	{
+		p.rungsIn = 0;
+		p.rungs = 0;
+		p.slideTo[0] = p.slideTo[1] = 0.0f;
+	}
+	else if ( !p.rungs && --p.rungsIn <= 0 )      // once: it does not move, and nor should they
+	{
+		p.rungsIn = 15;
+		FindRungs( p, o, floorZ, self, g_bodyAnim.ClimbReach() );
+	}
+	for ( int i = 0; i < 2; ++i )
+		p.slide[i] += ( p.slideTo[i] - p.slide[i] ) * ( 1.0f - expf( -dt / 0.08f ) );
+
+	// What the player points at, from where they are.
+	const Vector vo = ViewOffset();
+	const Vector head = { o.x + vo.x, o.y + vo.y, o.z + vo.z };
+	const ControllerPose& real = vr.RealWeaponHand();
+	const Vector eye = { o.x, o.y, floorZ + viewZ * 0.92f };
+	Vector from = head, dir, r, u;
+	if ( Pad().Active() || !real.valid )
+		AnglesToBasis( QAngle{ g_camera.ViewAngles().x + ( Pad().Active() ? Pad().GyroPitch() : 0.0f ),
+							   g_camera.ViewAngles().y + ( Pad().Active() ? Pad().GyroYaw() : 0.0f ), 0.0f }, dir, r, u );
+	else
+	{
+		const Vector h = g_camera.WorldOffsetForRoomPos( real.position );
+		const Vector e = g_camera.WorldOffsetForRoomPos( vr.Hmd().position );
+		const float k = g_third.Scale();
+		from = Vector{ head.x + ( h.x - e.x ) * k, head.y + ( h.y - e.y ) * k, head.z + ( h.z - e.z ) * k };
+		g_camera.SetWeaponTurn( false, Turn3() );
+		dir = g_camera.ShotForward( real.angles );
+	}
+	g_third.PointAt( eye, from, dir, dt,
+		[self]( const Vector& a, const Vector& e, float radius, float& fr, bool& solid, bool& person, Vector& who, bool& up ) {
+			void* ent = nullptr;
+			person = false;
+			if ( !g_collisionTrace.Valid() || !g_collisionTrace.SweepWhat( a, e, radius, self, fr, solid, ent, up ) )
+				return false;
+			const char* cls = ent && ent != g_entities.GetClientEntity( 0 ) ? g_netProps.ClassNameOf( ent ) : nullptr;
+			static const int s_origin = g_netProps.Find( "CBaseEntity", "m_vecOrigin" );
+			if ( cls && strstr( cls, "NPC" ) && s_origin > 0 )
+			{
+				person = true;
+				g_puppetHitClass = cls;
+				{
+					// The middle of them, but no higher than what was touched: a
+					// crouching one is not where a standing chest would be.
+					const Vector& at = *reinterpret_cast<const Vector*>( reinterpret_cast<const char*>( ent ) + s_origin );
+					const float hitZ = a.z + ( e.z - a.z ) * fr;
+					const float high = hitZ < at.z + 20.0f ? at.z + 20.0f : hitZ > at.z + 44.0f ? at.z + 44.0f : hitZ;
+					who = Vector{ at.x, at.y, high };
+				}
+			}
+			return true;
+		} );
+
+	// Pointing the gun, or only carrying it.
+	const VRInputState& in = vr.Input();
+	const DWORD now = GetTickCount();
+	const bool shoots = in.weaponTrigger || in.attack2 || in.grenade || in.melee || in.use;
+	if ( in.valid && ( shoots || in.zoom || in.weaponGrip || in.offHandGrip || in.offTrigger ) )
+		p.aimUntil = now + 1800;
+	p.armed = g_viewModelAnim.WeaponInHand() && !g_viewModelAnim.Unarmed();
+	// Reloading and drawing take both hands, up where they can be seen.
+	const bool busy = p.armed && g_viewModelAnim.Busy();
+	if ( busy && (int)( p.aimUntil - now ) < 400 )
+		p.busyUntil = now + 400;
+	const bool pistol = g_viewModelAnim.CurrentModelKey() && strstr( g_viewModelAnim.CurrentModelKey(), "magnum" );
+	const bool aiming = !g_third.Settings().freeTurn || (int)( p.aimUntil - now ) > 0;
+	const float want = ( aiming || (int)( p.busyUntil - now ) > 0 ) && p.armed && !ladder ? 1.0f : 0.0f;
+	p.aim += ( want - p.aim ) * ( 1.0f - expf( -dt / ( want > p.aim ? 0.05f : 0.18f ) ) );
+
+	const Vector& t = g_third.Toward();
+	const float aimYaw = atan2f( t.y, t.x ) * 57.29578f;
+	const float aimPitch = -atan2f( t.z, sqrtf( t.x * t.x + t.y * t.y ) ) * 57.29578f;
+	const float speed = sqrtf( p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] );
+	const bool walking = speed > 25.0f;
+	if ( ladder )
+	{
+		p.turning = false;
+		if ( p.rungs )
+			p.face = TurnTo( p.face, p.rungsYaw, dt, 0.07f );
+	}
+	else if ( aiming )
+	{
+		// On the move it faces the aim and steps sideways; standing, the waist turns
+		// first and the feet follow when it is a long way round.
+		const float off = fabsf( NormalizeAngle( aimYaw - p.face ) );
+		p.turning = walking || off > 50.0f || ( p.turning && off > 4.0f );
+		if ( p.turning )
+			p.face = TurnTo( p.face, aimYaw, dt, 0.07f );
+	}
+	else if ( walking )
+	{
+		p.turning = false;
+		p.face = TurnTo( p.face, atan2f( p.vel[1], p.vel[0] ) * 57.29578f, dt, 0.09f );
+	}
+
+	// The character's own blow (MeleeSwing), when the game starts one.
+	if ( p.swings != g_viewModelAnim.Swings() )
+	{
+		p.swings = g_viewModelAnim.Swings();
+		// Never cut off before it has landed: that is only a twitch.
+		if ( p.swing < 0.0f || p.swing > 0.42f )
+			p.swing = p.armed && !ladder ? 0.0f : -1.0f;
+		else
+			p.swing += dt;
+	}
+	else if ( p.swing >= 0.0f )
+		p.swing = p.swing + dt < MeleeSwing::kSeconds && !ladder ? p.swing + dt : -1.0f;
+	const MeleeSwing blow = MeleeSwing::At( p.swing, pistol );
+	if ( blow.weight > 0.0f )
+		p.aimUntil = (int)( p.aimUntil - now ) < 600 ? now + 600 : p.aimUntil;
+
+	BodyAnimInput bi;
+	bi.dt = dt;
+	for ( int i = 0; i < 3; ++i )
+		bi.velocity[i] = p.vel[i];
+	bi.yaw = p.face;
+	bi.onGround = ground || g_lastWaterLevel >= 2;
+	bi.onLadder = ladder;
+	bi.crouch = ( 64.0f - viewZ ) / 36.0f;
+	bi.armed = p.armed;
+	bi.aim = p.aim;
+	bi.hold = pistol ? p.aim : 1.0f;     // a lowered pistol is in one hand
+	bi.leftHanded = vr.IsLeftHanded();
+	const float off = NormalizeAngle( aimYaw - p.face );
+	const float look = fabsf( off ) < 80.0f ? 1.0f : 0.0f;      // it does not look behind itself
+	bi.pitch = aimPitch * ( p.aim > 0.3f ? 1.0f : look );
+	bi.twist = off * ( p.aim > 0.3f ? p.aim : 0.35f * look );
+	const float side = vr.IsLeftHanded() ? -1.0f : 1.0f;
+	bi.twist -= blow.twist * side;
+	BodyPose pose = g_bodyAnim.Update( bi );
+	PuppetLook( p, pose, eye, head, dt );
+	BodyRenderable& body = Body().renderable;
+	body.SetPuppet( &pose, Vector{ o.x + p.slide[0], o.y + p.slide[1], floorZ }, p.face, g_bodyAnim.FeetDown(), dt );
+	body.SetThirdPerson( true, true, QAngle{ 0.0f, p.face, 0.0f } );
+	body.UpdateSoft( dt, p.face, 0.0f, g_softDeg, g_softSquish, g_softAmount );
+
+	// The gun: held out along the aim, or low across the body. From the neck, so it
+	// goes with the character's own movement; the arms are solved to it.
+	const float* neck = body.PuppetNeck();
+	const Vector n = { neck[0], neck[1], neck[2] };
+	Vector af, ar, au, lf, lr, lu;
+	const Vector at = g_third.AimAt();
+	AnglesToBasis( QAngle{ aimPitch, aimYaw, 0.0f }, af, ar, au );
+	// A long gun low across the body; a pistol beside the leg.
+	AnglesToBasis( pistol ? QAngle{ 55.0f, p.face + side * 8.0f, 0.0f } : QAngle{ 30.0f, p.face + side * 50.0f, 0.0f },
+				   lf, lr, lu );
+	Vector ff, fr, fu;
+	AnglesToBasis( QAngle{ 0.0f, p.face, 0.0f }, ff, fr, fu );
+	const float reach = pistol ? 17.0f : 14.0f, a = p.aim * p.aim * ( 3.0f - 2.0f * p.aim );
+	const Vector up = { n.x + af.x * reach + ar.x * 4.0f * side - au.x * 1.0f,
+						n.y + af.y * reach + ar.y * 4.0f * side - au.y * 1.0f,
+						n.z + af.z * reach + ar.z * 4.0f * side - au.z * 1.0f };
+	const float lowF = pistol ? 6.0f : 9.0f, lowR = pistol ? 9.5f : 5.0f, lowD = pistol ? 20.0f - 6.0f * bi.crouch : 13.0f;
+	const Vector low = { n.x + ff.x * lowF + fr.x * lowR * side, n.y + ff.y * lowF + fr.y * lowR * side, n.z - lowD };
+	p.gun = Vector{ low.x + ( up.x - low.x ) * a, low.y + ( up.y - low.y ) * a, low.z + ( up.z - low.z ) * a };
+	const Vector gd = { at.x - p.gun.x, at.y - p.gun.y, at.z - p.gun.z };
+	const float gl = sqrtf( gd.x * gd.x + gd.y * gd.y + gd.z * gd.z ) + 0.001f;
+	Vector pf = { lf.x + ( gd.x / gl - lf.x ) * a, lf.y + ( gd.y / gl - lf.y ) * a, lf.z + ( gd.z / gl - lf.z ) * a };
+	p.gunAngles = QAngle{ -atan2f( pf.z, sqrtf( pf.x * pf.x + pf.y * pf.y ) ) * 57.29578f,
+						  atan2f( pf.y, pf.x ) * 57.29578f, 0.0f };
+	Vector gf, gr, gu;
+	if ( blow.weight > 0.0f )
+	{
+		const float f = blow.fwd * a, s = blow.out * a * side, h = blow.up * a;
+		p.gun = Vector{ p.gun.x + af.x * f + ar.x * s + au.x * h, p.gun.y + af.y * f + ar.y * s + au.y * h,
+						p.gun.z + af.z * f + ar.z * s + au.z * h };
+		p.gunAngles.x = p.gunAngles.x + blow.pitch * a;
+		p.gunAngles.x = p.gunAngles.x > 85.0f ? 85.0f : p.gunAngles.x < -85.0f ? -85.0f : p.gunAngles.x;
+		p.gunAngles.y = NormalizeAngle( p.gunAngles.y - blow.yaw * side * a );
+	}
+	AnglesToBasis( p.gunAngles, gf, gr, gu );
+	if ( blow.weight > 0.0f )
+		pf = gf;
+	// On a ladder it stays in the climbing hand, out of the way of the rungs.
+	if ( const float on = g_bodyAnim.Ladder() * ( 1.0f - a ); on > 0.001f )
+	{
+		const Matrix3x4& h = body.PuppetHand( vr.IsLeftHanded() ? 0 : 1 );
+		p.gun = Vector{ p.gun.x + ( h.m[0][3] - p.gun.x ) * on, p.gun.y + ( h.m[1][3] - p.gun.y ) * on,
+						p.gun.z + ( h.m[2][3] - p.gun.z ) * on };
+		p.gunAngles.x += ( -50.0f - p.gunAngles.x ) * on;
+		p.gunAngles.y = NormalizeAngle( p.gunAngles.y + NormalizeAngle( p.face - p.gunAngles.y ) * on );
+		AnglesToBasis( p.gunAngles, gf, gr, gu );
+	}
+	const float along = pistol ? 0.0f : 9.0f;
+	p.off = Vector{ p.gun.x + gf.x * along - gu.x * 2.0f, p.gun.y + gf.y * along - gu.y * 2.0f,
+					p.gun.z + gf.z * along - gu.z * 2.0f };
+
+	// As tracked hands, which is what the gun, the aim and the arms go by.
+	const float toRoom = -g_camera.RoomYawToWorld( 0.0f );
+	const auto Room = [&]( const Vector& w ) {
+		return g_camera.RoomPosForWorldOffset( Vector{ w.x - o.x, w.y - o.y, w.z - o.z } );
+	};
+	ControllerPose gun, offPose;
+	gun.position = Room( p.gun );
+	gun.angles = GamepadBackend::Untilt( QAngle{ p.gunAngles.x, NormalizeAngle( p.gunAngles.y + toRoom ), 0.0f },
+										 Pad().Settings().gunPitch, Pad().Settings().gunYaw );
+	gun.valid = true;
+	offPose.position = Room( p.off );
+	offPose.angles = gun.angles;
+	offPose.valid = true;
+	Pad().SetPuppetHands( gun, offPose );
+
+	// The barrel exactly on the line, once it is up.
+	p.turned = false;
+	if ( p.armed && p.aim > 0.02f )
+	{
+		const Vector goal = { pf.x, pf.y, pf.z };
+		const float l = sqrtf( goal.x * goal.x + goal.y * goal.y + goal.z * goal.z ) + 0.0001f;
+		Turn3 turn;
+		for ( int i = 0; i < 4; ++i )
+		{
+			g_camera.SetWeaponTurn( true, turn );
+			const Vector m = g_viewModel.ShootOffset( g_camera, gun.angles );
+			const Vector d = { at.x - p.gun.x - m.x, at.y - p.gun.y - m.y, at.z - p.gun.z - m.z };
+			const float dl = sqrtf( d.x * d.x + d.y * d.y + d.z * d.z ) + 0.001f;
+			const float on = a * ( 1.0f - blow.weight );      // in a blow it goes where that swings it
+			Vector w = { goal.x / l + ( d.x / dl - goal.x / l ) * on, goal.y / l + ( d.y / dl - goal.y / l ) * on,
+						 goal.z / l + ( d.z / dl - goal.z / l ) * on };
+			const float wl = sqrtf( w.x * w.x + w.y * w.y + w.z * w.z ) + 0.0001f;
+			turn = Turn3::Between( g_camera.ShotForward( gun.angles ), Vector{ w.x / wl, w.y / wl, w.z / wl } ) * turn;
+		}
+		g_camera.SetWeaponTurn( true, turn );
+		p.turn = turn;
+		p.turned = true;
+	}
+
+	// The game shoots, uses and swims along the way to the target whatever the drawn
+	// gun is doing: the first shot does not wait for it to come up.
+	{
+		const Vector s = g_camera.ShotFromGun() && g_viewModel.HaveShootOrigin()
+							 ? g_viewModel.ShootOriginWorld() : o;
+		Vector d = { at.x - s.x, at.y - s.y, at.z - s.z };
+		if ( d.x * t.x + d.y * t.y + d.z * t.z < 8.0f )
+			d = t;
+		g_camera.SetThrowAim( true, QAngle{ -atan2f( d.z, sqrtf( d.x * d.x + d.y * d.y ) ) * 57.29578f,
+											NormalizeAngle( atan2f( d.y, d.x ) * 57.29578f + toRoom ), 0.0f } );
+	}
+
+	PuppetEyes( vs );
+}
+
+// After the gun has its place: the character's hands, before the gun is drawn and
+// its grip takes them over.
+static void PosePuppet( const CViewSetup& vs )
+{
+	BodyProof& b = Body();
+	const PuppetState& p = g_puppet;
+	if ( !p.on || !b.renderable.Puppet() )
+		return;
+	b.pouchValid = false;
+	b.floorZ = vs.origin.z - g_lastViewOffsetZ;
+	b.gunOffHand = p.armed;
+	{
+		const bool pistol = g_viewModelAnim.CurrentModelKey() && strstr( g_viewModelAnim.CurrentModelKey(), "magnum" );
+		const float up = p.aim < 0.25f ? 0.0f : p.aim > 0.85f ? 1.0f : ( p.aim - 0.25f ) / 0.6f;
+		b.letGo = pistol && p.armed ? 1.0f - up * up * ( 3.0f - 2.0f * up ) : 0.0f;
+		// A pistol strikes from one hand.
+		if ( const float w = MeleeSwing::At( p.swing, pistol ).weight; pistol && p.armed && w > b.letGo )
+			b.letGo = w;
+		// The other hand climbs, whatever the gun.
+		b.letGo = p.armed && g_bodyAnim.Ladder() > b.letGo ? g_bodyAnim.Ladder() : b.letGo;
+	}
+	b.roomScale = g_camera.PositionalScale();
+	b.weaponCtrlValid = p.armed;
+	if ( !p.armed )
+	{
+		b.renderable.PlacePuppet( QAngle{ 0.0f, p.face, 0.0f } );
+		return;
+	}
+	const float curl[5] = { 0.35f, 0.35f, 0.35f, 0.35f, 0.35f };
+	b.renderable.SetCurl( curl );
+	b.renderable.PlaceHand( p.off, p.gunAngles, g_bodyHandTune, g_bodyHandOffset );
+	b.offAngWorld = p.gunAngles;
+	const ControllerPose& gun = g_vr->WeaponHand();
+	BodyAngleMatrix( g_camera.TurnWorldAngles( QAngle{ gun.angles.x, g_camera.RoomYawToWorld( gun.angles.y ),
+													   gun.angles.z } ), p.gun, b.weaponCtrlWorld );
+	b.supportLocalValid = false;
+}
+
+// "Copy my movements", crouched with the button. The game puts the eyes 28 units up,
+// and a body made to reach that sits on the floor. From outside nobody needs it so low:
+// the player, hands and gun go up together to a crouch somebody could walk in. Ducking
+// for real is copied as it is.
+static float FollowCrouchLift( float viewZ )
+{
+	static float s_lift = 0.0f;
+	const CViewSetup* vs = Stereo().ViewSetup();
+	float want = 0.0f;
+	if ( g_third.Active() && !g_third.Animated() && vs && viewZ > 1.0f )
+	{
+		const float down = ( 64.0f - viewZ - g_physicalCrouch.ViewCompensation() ) / 36.0f;
+		want = kFollowCrouchLift * ( down < 0.0f ? 0.0f : down > 1.0f ? 1.0f : down );
+		// Not into a low ceiling.
+		const int pi = g_engine.GetLocalPlayer();
+		void* self = pi > 0 && g_entities.Valid() ? g_entities.GetClientEntity( pi ) : nullptr;
+		float fr = 1.0f;
+		bool solid = false;
+		const Vector& o = vs->origin;
+		if ( want > 0.1f && g_collisionTrace.Valid() &&
+			 g_collisionTrace.RayWorld( o, Vector{ o.x, o.y, o.z + want + 6.0f }, self, fr, solid ) )
+		{
+			const float room = solid ? 0.0f : fr * ( want + 6.0f ) - 6.0f;
+			want = room < 0.0f ? 0.0f : room < want ? room : want;
+		}
+	}
+	s_lift += ( want - s_lift ) * 0.25f;
+	return s_lift < 0.01f ? 0.0f : s_lift;
+}
+
+// From inside the camera, once a frame: this frame's head and hands are known, and
+// neither the aim nor the gun has been placed yet.
+static void ThirdPersonFrame( IVRBackend& vr )
+{
+	static LARGE_INTEGER s_last = {}, s_freq = {};
+	LARGE_INTEGER now;
+	QueryPerformanceCounter( &now );
+	if ( !s_freq.QuadPart )
+		QueryPerformanceFrequency( &s_freq );
+	float dt = s_last.QuadPart ? (float)( now.QuadPart - s_last.QuadPart ) / (float)s_freq.QuadPart : 0.0f;
+	s_last = now;
+	dt = dt > 0.1f ? 0.1f : dt;
+
+	g_camera.SetWeaponTurn( false, Turn3() );
+	g_third.ClearTarget();
+	const CViewSetup* vs = Stereo().ViewSetup();
+	const BodyProof& b = Body();
+	const bool body = b.enabled && !b.failed && b.renderable.HandsOnly() && b.renderable.NumBones() > 0;
+	// A menu keeps the seat it was opened from. The game's own camera, a car and
+	// the main menu are never seen from it.
+	const bool can = ( g_third.Settings().mode != 0 ) && vs && Stereo().OwnsViewSetup() && body && g_thirdInGame &&
+					 !g_menuScene.MainMenu() && !g_inVehicle && !g_camera.PlayerFrozen() &&
+					 !g_camera.EngineDriving() && ( g_thirdGameplay || g_third.Active() );
+	if ( !can )
+	{
+		if ( g_third.Active() )
+		{
+			g_third.Leave();
+			LeavePuppet();
+			Body().eyes.valid = false;
+			Body().renderable.SetThirdPerson( false, false, QAngle{ 0.0f, 0.0f, 0.0f } );
+			g_laserDot.SetThirdPerson( false, Vector{ 0, 0, 0 }, false, Vector{ 0, 0, 0 } );
+			Log( "third person: back to first person%s",
+				 ( g_third.Settings().mode != 0 ) ? " while the game has the camera" : "" );
+		}
+		return;
+	}
+	if ( !g_thirdGameplay )
+	{
+		if ( g_puppet.on )
+		{
+			g_camera.SetWeaponTurn( g_puppet.turned, g_puppet.turn );
+			PuppetEyes( *vs );
+		}
+		return;
+	}
+
+	const int pi = g_engine.GetLocalPlayer();
+	void* self = ( pi > 0 && g_entities.Valid() ) ? g_entities.GetClientEntity( pi ) : nullptr;
+	const auto wall = [self]( const Vector& a, const Vector& e, float& fr, bool& solid ) {
+		return g_collisionTrace.Valid() && g_collisionTrace.RayWorld( a, e, self, fr, solid );
+	};
+	const auto any = [self]( const Vector& a, const Vector& e, float& fr, bool& solid ) {
+		Vector hit;
+		return g_collisionTrace.Valid() &&
+			   g_collisionTrace.HullEx( a, e, Vector{ 0.0f, 0.0f, 0.0f }, self, hit, fr, solid );
+	};
+	const Vector& po = g_camera.PositionalOffset();
+	const Vector eye = { vs->origin.x + po.x, vs->origin.y + po.y, vs->origin.z + po.z };
+	if ( g_third.Settings().mode == 2 || !g_third.Settings().mirror )
+	{
+		if ( PuppetReady() )
+		{
+			if ( !g_puppet.on )
+				Log( "view: %s, the character moves by animation", ViewName( g_third.Settings().mode ) );
+			PuppetFrame( vr, *vs, self, dt );
+			return;
+		}
+	}
+	if ( g_puppet.on )       // to the mirror from the animated view
+	{
+		g_third.Leave();
+		LeavePuppet();
+	}
+	if ( !g_third.Active() )
+		Log( "third person: on, %.2f m behind, %.2f up, %.2f to the side", g_third.Settings().back,
+			 g_third.Settings().up, g_third.Settings().side );
+	g_third.UpdateSeat( eye, g_camera.BodyYaw(), vr.IsLeftHanded(), dt, wall );
+	{
+		// Its head is the player's: the eyes straight ahead of it.
+		Vector f, r, u;
+		AnglesToBasis( g_camera.ViewAngles(), f, r, u );
+		BodyEyes& e = Body().eyes;
+		e.at = Vector{ eye.x + f.x * 200.0f, eye.y + f.y * 200.0f, eye.z + f.z * 200.0f };
+		e.valid = true;
+	}
+
+	const ControllerPose& gun = vr.WeaponHand();
+	if ( !gun.valid || !g_viewModelAnim.WeaponInHand() || g_viewModelAnim.Unarmed() ||
+		 ( Pad().Active() && Pad().Inspecting() ) )
+		return;
+	const Vector ho = g_camera.WorldOffsetForRoomPos( gun.position );
+	const Vector hand = { vs->origin.x + ho.x, vs->origin.y + ho.y,
+						  vs->origin.z + g_camera.DuckCompensation() + ho.z };
+	if ( Pad().Active() )
+	{
+		// The look points, and the gyro moves it.
+		Vector f, r, u;
+		AnglesToBasis( QAngle{ g_camera.ViewAngles().x + Pad().GyroPitch(),
+							   g_camera.ViewAngles().y + Pad().GyroYaw(), 0.0f }, f, r, u );
+		g_third.UpdateTarget( eye, AtSeat( eye ), f, dt, any );
+	}
+	else
+		g_third.UpdateTarget( eye, AtSeat( hand ), g_camera.ShotForward( gun.angles ), dt, any );
+	const Turn3 turn = g_third.Solve(
+		[&gun]( const Turn3& t ) {
+			g_camera.SetWeaponTurn( true, t );
+			return g_camera.ShotForward( gun.angles );
+		},
+		[&gun, &hand]( const Turn3& t ) {
+			g_camera.SetWeaponTurn( true, t );
+			const Vector o = g_viewModel.ShootOffset( g_camera, gun.angles );
+			return Vector{ hand.x + o.x, hand.y + o.y, hand.z + o.z };
+		} );
+	g_camera.SetWeaponTurn( true, turn );
+}
+
 static void UpdatePadAim( const CViewSetup* vs, bool gun )
 {
+	if ( g_third.Active() )   // ThirdPersonFrame aims it
+	{
+		g_padTrimPitch = g_padTrimYaw = 0.0f;
+		Pad().SetAim( 400.0f, 0.0f, 0.0f );
+		return;
+	}
 	const Vector& off = g_camera.PositionalOffset();
 	const Vector eye = { vs->origin.x + off.x, vs->origin.y + off.y, vs->origin.z + off.z };
-	const QAngle look = { g_camera.ViewAngles().x, g_camera.ViewAngles().y, 0.0f };
+	const QAngle look = { g_camera.ViewAngles().x + Pad().GyroPitch(),
+						  g_camera.ViewAngles().y + Pad().GyroYaw(), 0.0f };
 	Vector f, r, u;
 	AnglesToBasis( look, f, r, u );
 	float dist = 2000.0f;
@@ -5589,7 +6811,7 @@ static void UpdatePadAim( const CViewSetup* vs, bool gun )
 	g_padDist = 1.0f / inv;
 
 	const bool fromGun = g_camera.ShotFromGun();
-	if ( gun && !Pad().Inspecting() && g_camera.AimFromController() && !g_input.AttackHeld() &&
+	if ( gun && Pad().HoldsGun() && !Pad().Inspecting() && g_camera.AimFromController() && !g_input.AttackHeld() &&
 		 ( !g_firingUntilMs || (int)( GetTickCount() - g_firingUntilMs ) >= 0 ) &&
 		 ( !fromGun || g_viewModel.HaveShootOrigin() ) )
 	{
@@ -6867,6 +8089,7 @@ DWORD WINAPI InitThread( LPVOID )
 					 "Valid values are 'hmd' and 'controller'.", dir );
 	}
 	inputSettings.moveDeadzone = g_config.GetFloat( "controller_move_deadzone", 0.35f );
+	inputSettings.walk = g_config.GetBool( "controller_walk", true );
 	inputSettings.turnDeadzone = g_config.GetFloat( "controller_turn_deadzone", 0.35f );
 	inputSettings.snapTurn = g_config.GetBool( "controller_snap_turn", true );
 	inputSettings.snapDegrees = g_config.GetFloat( "controller_snap_degrees", 30.0f );
@@ -6912,6 +8135,18 @@ DWORD WINAPI InitThread( LPVOID )
 	inputSettings.useTrace = g_config.GetBool( "use_trace", false );
 	OffUse().SetEnabled( g_config.GetBool( "use_from_hand", true ) );
 	g_useHandPitch = g_config.GetFloat( "menu_pointer_pitch", 58.0f );
+	Climbing().enabled = g_config.GetBool( "ladder_help", true );
+	g_grabPitch = g_config.GetFloat( "grab_point_pitch", 20.0f );
+	{
+		GrabSettings gs;
+		gs.enabled = g_config.GetBool( "grab_in_hand", true );
+		gs.pull = g_config.GetBool( "grab_pull", true );
+		gs.hold = g_config.GetBool( "grab_hold", true );
+		gs.reach = g_config.GetFloat( "grab_reach", 160.0f );
+		gs.aimHelp = g_config.GetFloat( "grab_aim_help", 10.0f );
+		gs.glow = g_config.GetFloat( "grab_glow", 0.5f );
+		Grab().SetSettings( gs );
+	}
 	inputSettings.useAimHead = g_config.GetBool( "use_aim_head", true );
 	inputSettings.useAimTailSeconds = g_config.GetFloat( "use_aim_tail", 0.20f );
 	inputSettings.useTap = g_config.GetBool( "use_tap", true );
@@ -6964,6 +8199,7 @@ DWORD WINAPI InitThread( LPVOID )
 			im.saturation = g_config.GetFloat( "image_saturation", 1.0f );
 			im.sharpen = g_config.GetFloat( "image_sharpen", 0.0f );
 			im.hdr = g_config.GetFloat( "image_fake_hdr", 0.0f );
+			g_drawDistance = g_config.GetFloat( "draw_distance", 1.5f );
 			g_imageAdjust.SetSettings( im );
 		}
 		{
@@ -7261,6 +8497,7 @@ DWORD WINAPI InitThread( LPVOID )
 	// Everything talks to the pad's backend, which passes the real one through
 	// until a gamepad is used.
 	SetupGamepad();
+		SetupThirdPerson();
 	Pad().Attach( CreateVRBackend() );
 	g_vr = &Pad();
 	if ( g_vr->Init( vrSettings ) )
@@ -7383,6 +8620,7 @@ DWORD WINAPI InitThread( LPVOID )
 			g_keyRecenter.SetMods( mods );
 			g_keyToggle.SetMods( mods );
 			g_keyRoll.SetMods( mods );
+			g_keyView.SetMods( mods );
 
 			Log( "hotkeys: %sF9 recentre | %sF10 VR camera on/off | %sF11 roll "
 				 "on/off. Modifiers must match EXACTLY and the game must be "
@@ -7625,6 +8863,7 @@ DWORD WINAPI InitThread( LPVOID )
 			arm.wristMaxOff = g_config.GetFloat( "body_wrist_max_off", 70.0f );
 			b.renderable.SetArmModel( arm );
 			g_bodyFingers = g_config.GetBool( "body_fingers", true );
+			g_bodyCharacter = BodyCharacterFromName( g_config.GetString( "body_character", "blade" ) );
 			b.renderable.SetShow( BodyShowFromName( g_config.GetString( "body_show", "arms" ) ) );
 			{
 				LegSettings ls;
@@ -7635,10 +8874,15 @@ DWORD WINAPI InitThread( LPVOID )
 				g_leanMax = g_config.GetFloat( "body_lean_max", 16.0f );
 				if ( g_leanMax < g_leanStep )
 					g_leanMax = g_leanStep;
-				g_leanBackDeg = g_config.GetFloat( "body_lean_back", 20.0f );
+				g_lookLeanDeg = g_config.GetFloat( "body_look_lean", 12.0f );
+				g_neckLength = g_config.GetFloat( "body_neck_length", 9.0f );
+				g_softAmount = SoftAmountFromName( g_config.GetString( "body_soft_amount", "high" ) );
+				g_softDeg = g_config.GetFloat( "body_soft_angle", 8.0f );
+				g_softSquish = g_config.GetFloat( "body_soft_squish", 0.2f );
+				g_softSquish = g_softSquish < 0.0f ? 0.0f : ( g_softSquish > 0.5f ? 0.5f : g_softSquish );
 				g_legs.SetSettings( ls );
 				if ( ls.enabled )
-					g_legs.Load( SiblingPath( L"SE1\\models\\characters\\Humans\\male_shared.mdl" ) );
+					LoadBodyLegs();
 			}
 			b.renderable.SetGameLengths( g_config.GetBool( "body_gun_lengths", true ) );
 			char gripsPath[MAX_PATH];
@@ -7866,6 +9110,7 @@ DWORD WINAPI InitThread( LPVOID )
 		g_holsters.LogState();
 		g_manualReload.LogState();
 		g_weaponWheel.LogState();
+		Climbing().LogState();
 		g_bodyYaw.LogState();
 		g_imageAdjust.LogState();
 		g_redDot.LogState();
@@ -8086,6 +9331,8 @@ DWORD WINAPI InitThread( LPVOID )
 	if ( Movement().Enabled() )
 	{
 		const SixDofSettings& six = Movement().SixDof();
+		Log( "walk: stick at %.2f of full speed | %u tick(s) slowed", g_input.StickSpeedNow(),
+			 Movement().WalkTicks() );
 		Log( "sixdof: %s | hook %s | %u chase(s), %u step(s), %u blocked | "
 			 "starts past %.1f sideways (+%.2f per degree of lean tilt) / %.1f "
 			 "forward, stops inside %.1f | up to speed in %.2fs | chase %.2f "

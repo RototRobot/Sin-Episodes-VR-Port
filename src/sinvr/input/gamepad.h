@@ -12,12 +12,17 @@
 //
 // XInput is loaded by name and called from one worker thread: asking about an
 // empty slot can take milliseconds, which a frame does not have.
+//
+// A PS4 pad is read directly as well (ds4_pad.h), and both count as one pad: if
+// Steam Input also shows it as an Xbox pad, the two say the same. Its gyro moves
+// the gun off the look, by a limited angle: fine aim on top of the head's.
 #pragma once
 
 #include <windows.h>
 #include <math.h>
 #include <string.h>
 
+#include "ds4_pad.h"
 #include "../vr/vr_backend.h"
 #include "../vr_camera.h"
 #include "../../common/log.h"
@@ -42,7 +47,7 @@ enum PadAction
 {
 	kActNone = 0, kActJump, kActMelee, kActReload, kActUse, kActGrenade, kActAttack, kActAttack2,
 	kActCrouch, kActZoom, kActRadio, kActFlashlight, kActNext, kActPrev, kActSelect, kActMenu,
-	kActInspect, kActPistol, kActRifle, kActShotgun,
+	kActInspect, kActPistol, kActRifle, kActShotgun, kActView,
 	kActCount
 };
 
@@ -54,8 +59,19 @@ enum PadContext
 	kPadVrMenu,     // the mod's own settings panel
 };
 
+enum GyroMode
+{
+	kGyroOff = 0,
+	kGyroAiming,    // while the sights are up
+	kGyroAlways,
+};
+
 struct GamepadSettings
 {
+	int gyro = kGyroAiming;         // gamepad_gyro
+	float gyroSpeed = 1.5f;         // gamepad_gyro_speed: gun degrees for one of the pad's
+	float gyroRange = 60.0f;        // gamepad_gyro_range: furthest off the look, degrees
+	float gyroMove = 0.6f;          // gamepad_gyro_move: how much the hand swings with it, 0..1
 	int device = kInputAuto;        // input_device
 	bool crouchToggle = true;       // gamepad_crouch_toggle: pressed, not held
 	bool zoomToggle = false;        // gamepad_zoom_toggle
@@ -80,6 +96,7 @@ public:
 		m_inner = inner;
 		if ( !m_thread )
 			m_thread = CreateThread( nullptr, 0, &PollThread, this, 0, nullptr );
+		m_ds4.Start();
 	}
 
 	void SetSettings( const GamepadSettings& s ) { m_settings = s; }
@@ -90,7 +107,7 @@ public:
 		static const char* const names[kActCount] = {
 			"none", "jump", "melee", "reload", "use", "grenade", "attack", "attack2",
 			"crouch", "zoom", "radio", "flashlight", "next", "prev", "select", "menu",
-			"inspect", "pistol", "rifle", "shotgun" };
+			"inspect", "pistol", "rifle", "shotgun", "view" };
 		for ( int i = 0; s && i < kActCount; ++i )
 			if ( !_stricmp( s, names[i] ) )
 				return i;
@@ -133,6 +150,12 @@ public:
 	void SetMagazine( bool has ) { m_hasMag = has; }
 	void SetMagTop( const Vector& t ) { m_magTop = t; }
 
+	// How far the gyro holds the gun off the look (pitch down, yaw left, degrees).
+	float GyroPitch() const { return m_active && m_context == kPadGame ? m_gyroPitch : 0.0f; }
+	float GyroYaw() const { return m_active && m_context == kPadGame ? m_gyroYaw : 0.0f; }
+
+	// The gun is where BuildHands put it, trim and all: not so in a menu.
+	bool HoldsGun() const { return m_active && m_armed && m_context == kPadGame; }
 	bool MagOut() const { return m_active && m_mag > 0.12f; }
 	bool Inspecting() const { return m_active && m_inspect > 0.0f; }
 	bool Aiming() const { return m_active && m_aim > 0.0f; }
@@ -146,6 +169,11 @@ public:
 			 m_noXInput ? "NO XINPUT on this PC" : m_connected ? "pad connected" : "no pad found",
 			 m_dll, m_active ? "IN USE" : "motion controllers in use", m_switches, m_aimDistance,
 			 m_trimPitch, m_trimYaw );
+		m_ds4.LogState();
+		if ( m_active && m_settings.gyro != kGyroOff )
+			Log( "gamepad: gyro %s, %.1fx, within %.0f deg | now %.1f down %.1f left",
+				 m_settings.gyro == kGyroAlways ? "always" : "while aiming", m_settings.gyroSpeed,
+				 m_settings.gyroRange, m_gyroPitch, m_gyroYaw );
 		if ( m_active )
 			Log( "gamepad: sight %s %.1f %.1f %.1f from the hand, held %.0f from the eye | "
 				 "aim %.2f, inspect %.2f, magazine %.2f (top %.2f %.2f %.2f in the hand)",
@@ -160,10 +188,28 @@ public:
 		const bool ok = m_inner->Update();
 
 		AcquireSRWLockExclusive( &m_lock );
-		const Raw raw = m_raw;
-		const unsigned int tapped = m_tapped;
+		if ( m_rumbling && (int)( GetTickCount() - m_rumbleUntil ) >= 0 )
+		{
+			m_rumbling = false;
+			m_rumbleLow = m_rumbleHigh = 0;
+		}
+		if ( !m_rumbling )
+			m_ds4.Rumble( 0, 0 );
+		Raw raw = m_raw;
+		unsigned int tapped = m_tapped;
 		m_tapped = 0;
 		ReleaseSRWLockExclusive( &m_lock );
+		unsigned int tap4 = 0;
+		float left = 0.0f, lift = 0.0f;
+		const Ds4State d4 = m_ds4.Read( tap4, left, lift );
+		if ( d4.valid )
+		{
+			raw.connected = true;
+			raw.buttons |= FromDs4( d4.buttons );
+			Larger( raw.lx, raw.ly, d4.lx, d4.ly );
+			Larger( raw.rx, raw.ry, d4.rx, d4.ry );
+		}
+		tapped |= FromDs4( tap4 );
 		m_connected = raw.connected;
 
 		// A tap shorter than a frame still counts for one.
@@ -182,18 +228,32 @@ public:
 		{
 			m_crouch = m_zoom = m_wantInspect = m_wantMag = false;
 			m_aim = m_inspect = m_mag = 0.0f;
+			m_gyroPitch = m_gyroYaw = 0.0f;
+			m_gyroMs = 0;
 			m_lastMs = 0;
 			return ok;
 		}
 		m_swallow &= down;
 		BuildInput( down & ~m_swallow, pressed & ~m_swallow, lx, ly, rx, ry );
+		Gyro( left, lift, ( ( d4.buttons | tap4 ) & kDs4Touch ) != 0 );
 		BuildHands();
 		return ok;
 	}
 
 	const VRInputState& Input() const override { return m_active ? m_input : m_inner->Input(); }
-	const ControllerPose& WeaponHand() const override { return m_active ? m_gun : m_inner->WeaponHand(); }
-	const ControllerPose& OffHand() const override { return m_active ? m_off : m_inner->OffHand(); }
+	const ControllerPose& WeaponHand() const override { return m_puppet ? m_puppetGun : RealWeaponHand(); }
+	const ControllerPose& OffHand() const override { return m_puppet ? m_puppetOff : RealOffHand(); }
+	const ControllerPose& RealWeaponHand() const override { return m_active ? m_gun : m_inner->WeaponHand(); }
+	const ControllerPose& RealOffHand() const override { return m_active ? m_off : m_inner->OffHand(); }
+	// Hands held for an animated character (third_person.h), room space.
+	void SetPuppetHands( const ControllerPose& gun, const ControllerPose& off )
+	{
+		m_puppetGun = gun;
+		m_puppetOff = off;
+		m_puppet = true;
+	}
+	void ClearPuppetHands() { m_puppet = false; }
+	bool PuppetHands() const { return m_puppet; }
 	const ControllerPose& Controller( int hand ) const override
 	{
 		if ( !m_active )
@@ -219,6 +279,7 @@ public:
 		if ( !m_rumbling || (int)( until - m_rumbleUntil ) > 0 )
 			m_rumbleUntil = until;
 		m_rumbling = true;
+		m_ds4.Rumble( m_rumbleLow, m_rumbleHigh );
 		ReleaseSRWLockExclusive( &m_lock );
 		return true;
 	}
@@ -323,6 +384,69 @@ private:
 		return out;
 	}
 
+	static unsigned int FromDs4( unsigned int b )
+	{
+		static const unsigned int bit[kPadButtons] = {
+			kDs4Cross, kDs4Circle, kDs4Square, kDs4Triangle, kDs4L1, kDs4R1, kDs4L2, kDs4R2,
+			kDs4L3, kDs4R3, kDs4Up, kDs4Down, kDs4Left, kDs4Right, kDs4Share, kDs4Options };
+		unsigned int out = 0;
+		for ( int i = 0; i < kPadButtons; ++i )
+			if ( b & bit[i] )
+				out |= 1u << i;
+		return out;
+	}
+	static void Larger( float& x, float& y, float x2, float y2 )
+	{
+		if ( x2 * x2 + y2 * y2 > x * x + y * y )
+		{
+			x = x2;
+			y = y2;
+		}
+	}
+
+	// The pad's turning since last frame, onto the gun. `home`: put it back on the
+	// look (the touchpad's click).
+	void Gyro( float left, float lift, bool home )
+	{
+		const HmdPose& h = m_inner->Hmd();
+		const DWORD now = GetTickCount() | 1;
+		float dt = m_gyroMs ? ( now - m_gyroMs ) * 0.001f : 0.0f;
+		dt = dt > 0.1f ? 0.1f : dt;
+		const float headTurn = m_gyroMs && h.valid ? NormalizeAngle( h.angles.y - m_gyroHeadYaw ) : 0.0f;
+		m_gyroHeadYaw = h.angles.y;
+		m_gyroMs = now;
+		const bool on = m_context == kPadGame && m_armed && m_settings.gyro != kGyroOff &&
+						( m_settings.gyro == kGyroAlways || m_zoom );
+		if ( home )
+			m_gyroHomeMs = now;
+		if ( m_gyroHomeMs && now - m_gyroHomeMs > 250 )
+			m_gyroPitch = m_gyroYaw = 0.0f, m_gyroHomeMs = 0;   // all the way
+		if ( !on || m_gyroHomeMs )
+		{
+			const float k = expf( -dt / 0.05f );
+			m_gyroPitch *= k;
+			m_gyroYaw *= k;
+			return;
+		}
+		if ( m_wantInspect || m_inspect > 0.0f )
+			return;
+		// Turning in a chair turns the head and the pad together, and the look has
+		// that already: only what the pad does beyond it counts.
+		if ( left * headTurn > 0.0f )
+		{
+			const float both = fabsf( headTurn ) < fabsf( left ) ? fabsf( headTurn ) : fabsf( left );
+			left -= left > 0.0f ? both : -both;
+		}
+		m_gyroYaw += left * m_settings.gyroSpeed;
+		m_gyroPitch -= lift * m_settings.gyroSpeed;
+		const float n = sqrtf( m_gyroYaw * m_gyroYaw + m_gyroPitch * m_gyroPitch );
+		if ( n > m_settings.gyroRange && n > 0.001f )
+		{
+			m_gyroYaw *= m_settings.gyroRange / n;
+			m_gyroPitch *= m_settings.gyroRange / n;
+		}
+	}
+
 	static DWORD WINAPI PollThread( LPVOID self )
 	{
 		static_cast<GamepadBackend*>( self )->Poll();
@@ -348,7 +472,7 @@ private:
 		if ( !get )
 		{
 			m_noXInput = true;
-			LogWarn( "gamepad: no XInput library on this PC -- gamepads are not available" );
+			LogWarn( "gamepad: no XInput library on this PC -- only PS4 pads are available" );
 			return;
 		}
 		int slot = -1;
@@ -549,6 +673,7 @@ private:
 		in.crouch = m_crouch;
 		in.zoom = m_zoom;
 		in.flashlight = Has( pressed, kActFlashlight );
+		in.view = Has( pressed, kActView );
 		in.menu = Has( pressed, kActMenu );
 		m_input = in;
 	}
@@ -578,10 +703,36 @@ private:
 		m_gun.position = { h.position.x + f.x * fwd + r.x * out * side - u.x * dn,
 						   h.position.y + f.y * fwd + r.y * out * side - u.y * dn,
 						   h.position.z + f.z * fwd + r.z * out * side - u.z * dn };
-		// At the point being looked at, not alongside the look.
-		const Vector d = { h.position.x + f.x * dist - m_gun.position.x,
-						   h.position.y + f.y * dist - m_gun.position.y,
-						   h.position.z + f.z * dist - m_gun.position.z };
+		// The gyro swings the hand as well as turning it, about an elbow at the
+		// player's side. The pad knows only how it is turned: where it is in the room
+		// cannot be had from it, so this is the arm that would go with the turn.
+		if ( !menu && m_armed && m_settings.gyroMove > 0.0f && ( m_gyroPitch != 0.0f || m_gyroYaw != 0.0f ) )
+		{
+			const float ef = -3.0f, eo = 7.0f, ed = 12.0f;   // forward, out, down from the eyes
+			float sp = m_gyroPitch * m_settings.gyroMove, sy = m_gyroYaw * m_settings.gyroMove;
+			const float n = sqrtf( sp * sp + sy * sy );
+			if ( n > 45.0f )   // as far as a forearm goes
+			{
+				sp *= 45.0f / n;
+				sy *= 45.0f / n;
+			}
+			Vector sf, sr, su;
+			const float p = h.angles.x + sp;
+			AnglesToBasis( QAngle{ p < -88.0f ? -88.0f : p > 88.0f ? 88.0f : p, h.angles.y + sy, 0.0f }, sf, sr, su );
+			const Vector elbow = Along( h.position, f, ef, r, eo * side, u, -ed );
+			m_gun.position = Along( elbow, sf, fwd - ef, sr, ( out - eo ) * side, su, ed - dn );
+		}
+		// At the point being looked at, not alongside the look; the gyro moves it.
+		Vector tf = f;
+		if ( !menu && ( m_gyroPitch != 0.0f || m_gyroYaw != 0.0f ) )
+		{
+			Vector tr, tu;
+			float p = h.angles.x + m_gyroPitch;
+			p = p < -88.0f ? -88.0f : p > 88.0f ? 88.0f : p;
+			AnglesToBasis( QAngle{ p, h.angles.y + m_gyroYaw, 0.0f }, tf, tr, tu );
+		}
+		const Vector at = Along( h.position, tf, dist, r, 0.0f, u, 0.0f );
+		const Vector d = { at.x - m_gun.position.x, at.y - m_gun.position.y, at.z - m_gun.position.z };
 		QAngle aim = { -atan2f( d.z, sqrtf( d.x * d.x + d.y * d.y ) ) * 57.29578f,
 					   atan2f( d.y, d.x ) * 57.29578f, 0.0f };
 		if ( !menu )
@@ -591,7 +742,7 @@ private:
 		}
 		aim.x = aim.x < -88.0f ? -88.0f : aim.x > 88.0f ? 88.0f : aim.x;
 		if ( !menu )
-			aim = Raise( h, f, r, u, side, dist, aim );
+			aim = Raise( h, f, r, u, side, at, aim );
 		m_gun.angles = Untilt( aim, menu ? m_settings.menuPitch : m_settings.gunPitch,
 							   menu ? m_settings.menuYaw : m_settings.gunYaw );
 		m_gun.valid = true;
@@ -631,7 +782,7 @@ private:
 	// The gun brought up to the eye (zoom), or across the chest to be looked at.
 	// Moves m_gun.position; returns the gun's angles.
 	QAngle Raise( const HmdPose& h, const Vector& f, const Vector& r, const Vector& u, float side,
-				  float dist, QAngle aim )
+				  const Vector& at, QAngle aim )
 	{
 		const DWORD now = GetTickCount();
 		float dt = m_lastMs ? ( now - m_lastMs ) * 0.001f : 0.0f;
@@ -652,7 +803,6 @@ private:
 			float ipd = fabsf( m_inner->GetEyeParams( eye ).offsetRight );
 			ipd = ipd < 0.5f || ipd > 2.0f ? 1.25f : ipd;
 			const Vector e = Along( h.position, hf, 0.0f, hr, eye ? ipd : -ipd, hu, 0.0f );
-			const Vector at = Along( h.position, f, dist, r, 0.0f, u, 0.0f );
 			Vector l = { at.x - e.x, at.y - e.y, at.z - e.z };
 			const float n = sqrtf( l.x * l.x + l.y * l.y + l.z * l.z );
 			const Vector sight = Along( e, l, m_relief / ( n > 1.0f ? n : 1.0f ), r, 0.0f, u, 0.0f );
@@ -759,6 +909,9 @@ private:
 	volatile bool m_noXInput = false;
 	char m_dll[32] = {};
 
+	Ds4Pad m_ds4;
+	float m_gyroPitch = 0.0f, m_gyroYaw = 0.0f, m_gyroHeadYaw = 0.0f;
+	DWORD m_gyroMs = 0, m_gyroHomeMs = 0;
 	bool m_connected = false;
 	bool m_active = false;
 	bool m_armed = false;
@@ -779,6 +932,8 @@ private:
 	float m_trimPitch = 0.0f, m_trimYaw = 0.0f;
 	VRInputState m_input;
 	ControllerPose m_gun, m_off;
+	bool m_puppet = false;
+	ControllerPose m_puppetGun, m_puppetOff;
 };
 
 inline GamepadBackend& Pad()

@@ -50,11 +50,12 @@ struct GameInputSettings
 
 	MovementDirection movementDirection = kMoveDirHmd;
 
-	// Below this the stick is treated as centred. Sticks rest slightly off zero
-	// and Source has no analog movement here anyway -- it is a binary +forward
-	// -- so a generous deadzone costs nothing and stops drift walking you into
-	// walls while you stand still.
+	// Below this the stick is treated as centred. Sticks rest slightly off zero,
+	// and a generous deadzone stops drift walking you into walls while you stand
+	// still. +forward and its kin are on or off; the speed is StickSpeed's.
 	float moveDeadzone = 0.35f;
+	// A light push walks, a full push runs (controller_walk). See StickSpeed.
+	bool walk = true;
 	float turnDeadzone = 0.35f;
 
 	// Snap turning by default. Smooth stick turning is a well-known nausea
@@ -258,7 +259,19 @@ public:
 			RotateStick( mx, my, moveYawOffset );
 		m_lastMoveYawOffset = moveYawOffset;
 
-		const float dz = m_settings.moveDeadzone;
+		// Round when walking is on, or half a push on a diagonal would be inside
+		// the deadzone on both axes and go nowhere; then the nearest of eight ways.
+		float dz = m_settings.moveDeadzone;
+		m_stickSpeed = 1.0f;
+		if ( m_settings.walk )
+		{
+			const float push = sqrtf( mx * mx + my * my );
+			if ( push > dz )
+			{
+				m_stickSpeed = StickSpeed( push, dz );
+				dz = push * 0.3827f;    // sin 22.5
+			}
+		}
 
 		Hold( engine, m_forward, my > dz, "+forward", "-forward" );
 		Hold( engine, m_back, my < -dz, "+back", "-back" );
@@ -274,7 +287,7 @@ public:
 				m_gripDownMs = now;
 				// A press inside a holster zone is a draw (handled below), and
 				// nothing else for the rest of that squeeze.
-				m_gripSpent = m_holsters && m_holsters->Settings().enabled &&
+				m_gripSpent = !m_handsFree && m_holsters && m_holsters->Settings().enabled &&
 							  m_holsters->SlotForCurrentZone() > 0;
 				m_gripTrigger = in.weaponTrigger;
 			}
@@ -284,7 +297,7 @@ public:
 					m_gripTrigger = true;
 				// With grenades on the belt (input/grenade_belt.h) a grenade is
 				// taken from there instead, and the held grip does nothing.
-				if ( !m_settings.manualGrenades &&
+				if ( ( !m_settings.manualGrenades || m_handsFree ) &&
 					 !m_gripGrenade && !m_gripSpent && !m_gripTrigger && !m_blockAttack &&
 					 (DWORD)( now - m_gripDownMs ) >=
 						 (DWORD)( m_settings.gripGrenadeDelay * 1000.0f ) )
@@ -305,7 +318,7 @@ public:
 		// trigger used to do it too; that was redundant and is gone.
 		const bool alt = in.pad ? in.attack2
 								: !m_blockAttack && in.weaponTrigger && in.weaponGrip && !m_gripGrenade;
-		Hold( engine, m_melee, in.pad && in.melee, "+melee", "-melee" );
+		Hold( engine, m_melee, in.pad ? in.melee : m_handsFree && in.offTrigger, "+melee", "-melee" );
 		Hold( engine, m_attack, fire, "+attack", "-attack" );
 		Hold( engine, m_attack2, alt, "+attack2", "-attack2" );
 		Hold( engine, m_jump, in.jump, "+jump", "-jump" );
@@ -436,7 +449,12 @@ public:
 			{
 				const DWORD now = GetTickCount();
 				wantUse = false;
-				if ( m_useTapPending )
+				if ( m_useTapAsked && !in.use && !m_usePhysWas && !m_useTapPending )
+				{
+					wantUse = true;
+					m_useTapPending = true;
+				}
+				else if ( m_useTapPending )
 				{
 					// The frame after a click was sent: let it go. A new press
 					// landing on this very frame still starts its own timer.
@@ -480,6 +498,9 @@ public:
 					m_useHolding = false;
 				}
 			}
+			else if ( m_useTapAsked )
+				wantUse = true;
+			m_useTapAsked = false;
 			m_usePhysWas = in.use;
 			Hold( engine, m_use, wantUse, "+use", "-use" );
 		}
@@ -487,7 +508,7 @@ public:
 		// a button held at the moment the setting changes is released
 		// exactly once instead of sticking down forever.
 		Hold( engine, m_reload,
-			  ( !in.pad && ( m_settings.suppressReloadButton || m_blockReloadButton ) ) ? false : in.reload,
+			  ( !in.pad && ( ( m_settings.suppressReloadButton && !m_handsFree ) || m_blockReloadButton ) ) ? false : in.reload,
 			  "+reload", "-reload" );
 		// Down on the turn stick ducks. ORed with the button and the physical
 		// crouch so there is still exactly ONE writer of +duck -- two would each
@@ -499,7 +520,9 @@ public:
 						 StickPushed( in, +1.0f );
 		Hold( engine, m_zoom, m_stickZoom && !in.pad, "+zoom", "-zoom" );
 
-		Hold( engine, m_crouch, in.crouch || m_physicalCrouch || m_stickCrouch,
+		// Never on a ladder: off the ground the game draws the feet up to the head, which
+		// throws the player up it.
+		Hold( engine, m_crouch, !m_onLadder && ( in.crouch || m_physicalCrouch || m_stickCrouch ),
 			  "+duck", "-duck" );
 
 		// SiN has a STANDALONE grenade throw -- `bind "g" "+grenade"` in its own
@@ -524,7 +547,7 @@ public:
 		// no difference at all.
 		if ( in.nextWeapon && !m_beltAtHand )
 		{
-			const int slot = m_holsters ? m_holsters->SlotForCurrentZone() : 0;
+			const int slot = m_holsters && !m_handsFree ? m_holsters->SlotForCurrentZone() : 0;
 			if ( m_holsters )
 				m_holsters->NotePress( slot > 0 );
 			if ( slot > 0 )
@@ -730,6 +753,7 @@ public:
 	{
 		if ( !engine.Valid() )
 			return;
+		m_stickSpeed = 1.0f;
 		Hold( engine, m_forward, false, "+forward", "-forward" );
 		Hold( engine, m_back, false, "+back", "-back" );
 		Hold( engine, m_moveLeft, false, "+moveleft", "-moveleft" );
@@ -768,11 +792,17 @@ public:
 	// which is how a player ends up stuck crouching after letting go of a
 	// button they were not the last to press.
 	void SetPhysicalCrouch( bool v ) { m_physicalCrouch = v; }
+	void SetOnLadder( bool v ) { m_onLadder = v; }
 	// Manual reload (manual_reload.h), set each frame before Apply: the trigger
 	// is held off from the magazine drop until the rack, and the reload button
 	// is the reload's own.
 	// The off hand's grip is busy (magazine, foregrip): not a +use this frame.
 	void SetUseBlock( bool v ) { m_blockUse = v; }
+	// One click of Use, from something that took the grip and did not need it.
+	void ClickUse() { m_useTapAsked = true; }
+	// The hands do nothing by themselves (an animated character): the buttons do.
+	// Hold the gun hand's grip for a grenade, the off hand's trigger hits.
+	void SetHandsFree( bool v ) { m_handsFree = v; }
 	unsigned int GripGrenades() const { return m_gripGrenades; }
 	// The grenade belt: the gun hand is on a grenade (its grip press is a grab,
 	// not a holster draw), and +grenade is held while one is in the hand.
@@ -790,12 +820,28 @@ public:
 	// Optional. Null means the grip behaves exactly as it always did.
 	void SetHolsterZones( HolsterZones* h ) { m_holsters = h; }
 
+	// The share of full speed for a push of the stick: a steady walk for the first
+	// part of the travel, then up to a run just short of the end. The walk is 95
+	// of the game's 237.5 u/s: below 90 the game plays no footsteps.
+	static float StickSpeed( float push, float deadzone )
+	{
+		constexpr float kWalk = 0.4f, kRunAt = 0.9f, kWalkPart = 0.5f;
+		if ( push >= kRunAt || deadzone >= kRunAt - 0.05f )
+			return 1.0f;
+		const float t = ( push - deadzone ) / ( kRunAt - deadzone );
+		return t <= kWalkPart ? kWalk : kWalk + ( 1.0f - kWalk ) * ( t - kWalkPart ) / ( 1.0f - kWalkPart );
+	}
+	// As of the last Apply; 1 when the stick is centred, so a keyboard runs.
+	float StickSpeedNow() const { return m_stickSpeed; }
+
 	// Diagnostics for the heartbeat.
 	unsigned int CommandsIssued() const { return m_commandsIssued; }
 	float LastTurnDelta() const { return m_lastTurnDelta; }
 	float LastMoveYawOffset() const { return m_lastMoveYawOffset; }
 
 private:
+	float m_stickSpeed = 1.0f;
+
 	// Controller-relative movement, done entirely on this side.
 	//
 	// Source's +forward moves along the VIEW yaw, and there is no cvar for
@@ -936,12 +982,15 @@ private:
 	unsigned int m_commandsIssued = 0;
 	HolsterZones* m_holsters = nullptr;
 	bool m_physicalCrouch = false;
+	bool m_onLadder = false;
 	bool m_blockAttack = false;
 	bool m_blockReloadButton = false;
 	bool m_blockUse = false;
+	bool m_useTapAsked = false;
 	// The gun hand's grip (see Apply).
 	DWORD m_gripDownMs = 0;
 	bool m_gripSpent = false;
+	bool m_handsFree = false;
 	bool m_gripTrigger = false;
 	bool m_gripGrenade = false;
 	bool m_beltGrenade = false;
